@@ -6,7 +6,10 @@ import {
   createJob,
   deleteAsset,
   type EntitlementsResponse,
+  estimateUpscaleOutput,
   fetchEntitlements,
+  getAssetDownloadUrl,
+  getAssetProxyUrl,
   getAssetUrl,
   getJob,
   getTransparentExportUrl,
@@ -60,7 +63,7 @@ export function App() {
   const [simulateFailure, setSimulateFailure] = useState(false);
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
-  const [maskResult, setMaskResult] = useState<JobResult | null>(null);
+  const [activeResult, setActiveResult] = useState<JobResult | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -102,8 +105,12 @@ export function App() {
             reconnecting: false,
             resumed: prev?.resumed ?? false,
           }));
-          if (ev.event === "job.completed" && ev.result?.layerType === "mask") {
-            setMaskResult(ev.result);
+          if (
+            ev.event === "job.completed" &&
+            ev.result &&
+            (ev.result.layerType === "mask" || ev.result.layerType === "raster")
+          ) {
+            setActiveResult(ev.result);
             saveActiveResult(ev.result);
           }
           if (isTerminal(nextStatus)) {
@@ -126,8 +133,11 @@ export function App() {
       setAsset(persistedAsset);
     }
     const persistedResult = loadActiveResult();
-    if (persistedResult && persistedResult.layerType === "mask") {
-      setMaskResult(persistedResult);
+    if (
+      persistedResult &&
+      (persistedResult.layerType === "mask" || persistedResult.layerType === "raster")
+    ) {
+      setActiveResult(persistedResult);
     }
     const persistedJobId = loadActiveJobId();
     if (persistedJobId) {
@@ -144,8 +154,11 @@ export function App() {
             reconnecting: false,
             resumed: true,
           });
-          if (data.result?.layerType === "mask") {
-            setMaskResult(data.result);
+          if (
+            data.result &&
+            (data.result.layerType === "mask" || data.result.layerType === "raster")
+          ) {
+            setActiveResult(data.result);
             saveActiveResult(data.result);
           }
           if (!isTerminal(data.status)) {
@@ -172,7 +185,7 @@ export function App() {
       const uploaded = await uploadAsset(file);
       saveActiveAsset(uploaded);
       saveActiveResult(null);
-      setMaskResult(null);
+      setActiveResult(null);
       setAsset(uploaded);
     } catch (err) {
       setErrorText(
@@ -194,7 +207,7 @@ export function App() {
       saveActiveResult(null);
       saveActiveJobId(null);
       setAsset(null);
-      setMaskResult(null);
+      setActiveResult(null);
       setJob(null);
       setNotice(messages.upload.discarded);
     } catch (err) {
@@ -209,7 +222,7 @@ export function App() {
   const handleProxyError = useCallback(() => {
     saveActiveAsset(null);
     saveActiveResult(null);
-    setMaskResult(null);
+    setActiveResult(null);
     setAsset(null);
   }, []);
 
@@ -276,11 +289,31 @@ export function App() {
     }
   };
 
+  const allowedScaleFactors = entitlements?.limits.allowedUpscaleFactors ?? [2, 4];
+  const maxUpscaleMp = entitlements?.limits.maxUpscaleOutputMegapixels ?? 16;
+  const upscaleEstimate =
+    asset && operation === "upscale"
+      ? estimateUpscaleOutput(asset.width, asset.height, scaleFactor, maxUpscaleMp)
+      : null;
+
   const canRun =
     Boolean(asset) &&
     !uploading &&
     (operation !== "inpaint" || ownershipAttestation) &&
+    (operation !== "upscale" || !upscaleEstimate?.exceedsTier) &&
     (!job || isTerminal(job.status));
+
+  const stageResultUrl = activeResult
+    ? activeResult.layerType === "mask"
+      ? getAssetUrl(activeResult.assetId)
+      : activeResult.layerType === "raster"
+        ? getAssetProxyUrl(activeResult.assetId, 1600)
+        : null
+    : null;
+  const stageResultKind =
+    activeResult && (activeResult.layerType === "mask" || activeResult.layerType === "raster")
+      ? activeResult.layerType
+      : null;
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -447,21 +480,43 @@ export function App() {
             </div>
 
             {operation === "upscale" && (
-              <div className="mt-3 flex items-center justify-between text-xs">
-                <span style={{ color: "var(--text-secondary)" }}>{messages.operations.scaleLabel}</span>
-                <select
-                  value={scaleFactor}
-                  onChange={(e) => setScaleFactor(Number(e.target.value) === 4 ? 4 : 2)}
-                  className="rounded border px-2 py-1 text-xs font-mono"
-                  style={{
-                    borderColor: "var(--border-strong)",
-                    backgroundColor: "var(--bg-elevated)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <option value={2}>2x</option>
-                  <option value={4}>4x</option>
-                </select>
+              <div className="mt-3 flex flex-col gap-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>{messages.operations.scaleLabel}</span>
+                  <select
+                    value={scaleFactor}
+                    onChange={(e) => setScaleFactor(Number(e.target.value) === 4 ? 4 : 2)}
+                    className="rounded border px-2 py-1 text-xs font-mono"
+                    style={{
+                      borderColor: "var(--border-strong)",
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {allowedScaleFactors.map((f) => (
+                      <option key={f} value={f}>
+                        {f}x
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {upscaleEstimate && (
+                  <p
+                    className="font-mono text-[11px]"
+                    style={{
+                      color: upscaleEstimate.exceedsTier
+                        ? "var(--status-error)"
+                        : "var(--text-secondary)",
+                    }}
+                  >
+                    {messages.operations.upscaleEstimate}: {upscaleEstimate.outWidth}×
+                    {upscaleEstimate.outHeight} ({upscaleEstimate.megapixels.toFixed(1)} MP /{" "}
+                    {maxUpscaleMp} MP)
+                    {upscaleEstimate.exceedsTier
+                      ? ` — ${messages.operations.upscaleExceedsTierHint}`
+                      : ""}
+                  </p>
+                )}
               </div>
             )}
 
@@ -579,6 +634,21 @@ export function App() {
                     <p style={{ color: "var(--text-secondary)" }}>
                       {job.result.boundingBox.width}×{job.result.boundingBox.height} @ ({job.result.offset.x}, {job.result.offset.y})
                     </p>
+                    {asset && job.result.layerType === "raster" && (
+                      <div className="mt-1 flex flex-col gap-1.5 font-sans">
+                        <a
+                          href={getAssetDownloadUrl(job.result.assetId)}
+                          download="gdet-upscaled.png"
+                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                          style={{
+                            backgroundColor: "var(--accent-bg)",
+                            color: "var(--accent-fg)",
+                          }}
+                        >
+                          {messages.job.downloadUpscaled}
+                        </a>
+                      </div>
+                    )}
                     {asset && job.result.layerType === "mask" && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
                         <a
@@ -625,7 +695,8 @@ export function App() {
 
         <CanvasStage
           proxyUrl={asset?.proxyUrl ?? null}
-          maskUrl={maskResult ? getAssetUrl(maskResult.assetId) : null}
+          resultUrl={stageResultUrl}
+          resultLayerKind={stageResultKind}
           onProxyError={handleProxyError}
         />
       </main>

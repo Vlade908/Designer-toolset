@@ -110,6 +110,10 @@ pub fn build_router(state: AppState) -> Router {
             get(assets::get_asset).delete(assets::delete_asset),
         )
         .route(
+            "/api/v1/assets/{asset_id}/proxy",
+            get(assets::get_asset_proxy),
+        )
+        .route(
             "/api/v1/assets/{asset_id}/export",
             get(assets::export_transparent_png),
         )

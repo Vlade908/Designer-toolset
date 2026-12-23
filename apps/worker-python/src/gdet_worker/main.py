@@ -17,6 +17,8 @@ from gdet_worker.engines.birefnet_engine import (
     InferenceOomError,
     UnsupportedOperationError,
 )
+from gdet_worker.engines.realesrgan_engine import RealEsrganEngine
+from gdet_worker.engines.router import MultiModelRouter
 from gdet_worker.scheduler import WeightedFairScheduler
 from gdet_worker.stub_engine import (
     JobCancelledError,
@@ -86,6 +88,42 @@ def _build_engine(config: WorkerConfig) -> InferenceEngine:
         )
         logger.info("BiRefNetEngine carregada providers=%s", engine.active_providers)
         return engine
+
+    if config.worker_engine == "realesrgan":
+        upscaler = RealEsrganEngine(
+            model_path=config.realesrgan_model_path,
+            manifest_path=config.birefnet_manifest_path,
+            expected_sha256=config.realesrgan_model_sha256,
+            device=config.realesrgan_device,
+            cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+            tile_size=config.upscale_tile_size,
+            tile_overlap=config.upscale_tile_overlap,
+        )
+        logger.info("RealEsrganEngine carregada providers=%s", upscaler.active_providers)
+        return upscaler
+
+    if config.worker_engine == "gpu":
+        logger.info("MultiModelRouter LRU-1 pronto (remove_bg + upscale sob demanda)")
+        return MultiModelRouter(
+            {
+                "remove_bg": lambda: BiRefNetEngine(
+                    model_path=config.birefnet_model_path,
+                    manifest_path=config.birefnet_manifest_path,
+                    expected_sha256=config.birefnet_model_sha256,
+                    device=config.birefnet_device,
+                    cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+                ),
+                "upscale": lambda: RealEsrganEngine(
+                    model_path=config.realesrgan_model_path,
+                    manifest_path=config.birefnet_manifest_path,
+                    expected_sha256=config.realesrgan_model_sha256,
+                    device=config.realesrgan_device,
+                    cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+                    tile_size=config.upscale_tile_size,
+                    tile_overlap=config.upscale_tile_overlap,
+                ),
+            }
+        )
 
     logger.info("StubInferenceEngine carregada (CPU-only)")
     return StubInferenceEngine(

@@ -235,6 +235,36 @@ pub fn apply_alpha_mask_png(source_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8
     encode_clean_png(src_rgba.as_raw(), sw, sh)
 }
 
+/// Redimensiona um PNG existente em Rust puro para preview leve no CanvasEngine.
+pub fn downscale_png_proxy(png_bytes: &[u8], max_edge: u32) -> Result<Vec<u8>, AppError> {
+    let clamped_edge = max_edge.clamp(128, 2048);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::new(Cursor::new(png_bytes));
+    reader.set_format(ImageFormat::Png);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|_| {
+            AppError::unprocessable(
+                "INVALID_PROXY_SOURCE",
+                "errors.upload.decodeFailed",
+                "falha ao decodificar PNG para gerar proxy",
+            )
+        })?;
+
+    let (w, h) = (decoded.width(), decoded.height());
+    if w.max(h) <= clamped_edge {
+        return Ok(png_bytes.to_vec());
+    }
+    let resized = decoded.resize(clamped_edge, clamped_edge, FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    encode_clean_png(rgba.as_raw(), rgba.width(), rgba.height())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +386,20 @@ mod tests {
                 assert_eq!(rgba.get_pixel(4, 12)[3], 0);
                 assert_eq!(rgba.get_pixel(24, 12)[3], 255);
                 assert_eq!(rgba.get_pixel(24, 12)[0], 24);
+            }
+        }
+    }
+
+    #[test]
+    fn downscales_existing_png_into_proxy() {
+        let src = make_png(640, 320);
+        let proxy = downscale_png_proxy(&src, 160);
+        assert!(proxy.is_ok());
+        if let Ok(bytes) = proxy {
+            let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png);
+            assert!(decoded.is_ok());
+            if let Ok(img) = decoded {
+                assert_eq!((img.width(), img.height()), (160, 80));
             }
         }
     }

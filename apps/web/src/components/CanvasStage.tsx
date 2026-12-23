@@ -3,16 +3,23 @@ import {
   type BackdropStyle,
   CanvasEngine,
   type CompareViewMode,
+  type ResultLayerKind,
 } from "../canvas/CanvasEngine";
 import { messages } from "../i18n";
 
 interface CanvasStageProps {
   proxyUrl: string | null;
-  maskUrl: string | null;
+  resultUrl: string | null;
+  resultLayerKind: ResultLayerKind | null;
   onProxyError?: () => void;
 }
 
-export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProps) {
+export function CanvasStage({
+  proxyUrl,
+  resultUrl,
+  resultLayerKind,
+  onProxyError,
+}: CanvasStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CanvasEngine | null>(null);
@@ -74,14 +81,14 @@ export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProp
     const engine = engineRef.current;
     if (!engine) return;
     let cancelled = false;
-    void engine.setMaskFromUrl(maskUrl).catch(() => {
+    void engine.setResultLayer(resultUrl, resultLayerKind).catch(() => {
       if (cancelled) return;
-      void engine.setMaskFromUrl(null);
+      void engine.setResultLayer(null, null);
     });
     return () => {
       cancelled = true;
     };
-  }, [maskUrl]);
+  }, [resultUrl, resultLayerKind]);
 
   useEffect(() => {
     engineRef.current?.setViewMode(viewMode);
@@ -95,7 +102,8 @@ export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProp
     engineRef.current?.setSplitPosition(splitPercent / 100);
   }, [splitPercent]);
 
-  const hasMask = Boolean(maskUrl);
+  const hasResult = Boolean(resultUrl && resultLayerKind);
+  const showBackdropPicker = resultLayerKind === "mask";
 
   return (
     <section
@@ -117,7 +125,7 @@ export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProp
             {messages.canvas.zoomLabel}: {zoomPercent}%
           </span>
 
-          {hasMask && (
+          {hasResult && (
             <>
               <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
                 {(["after", "before", "split"] as const).map((mode) => {
@@ -145,31 +153,33 @@ export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProp
                 })}
               </div>
 
-              <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
-                {(["checkerboard", "dark", "light"] as const).map((style) => {
-                  const label =
-                    style === "checkerboard"
-                      ? messages.canvas.backdropChecker
-                      : style === "dark"
-                        ? messages.canvas.backdropDark
-                        : messages.canvas.backdropLight;
-                  return (
-                    <button
-                      key={style}
-                      type="button"
-                      onClick={() => setBackdrop(style)}
-                      className="px-2 py-1 text-[11px] font-medium"
-                      style={{
-                        backgroundColor:
-                          backdrop === style ? "var(--bg-elevated)" : "var(--bg-surface)",
-                        color: "var(--text-primary)",
-                      }}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
+              {showBackdropPicker && (
+                <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
+                  {(["checkerboard", "dark", "light"] as const).map((style) => {
+                    const label =
+                      style === "checkerboard"
+                        ? messages.canvas.backdropChecker
+                        : style === "dark"
+                          ? messages.canvas.backdropDark
+                          : messages.canvas.backdropLight;
+                    return (
+                      <button
+                        key={style}
+                        type="button"
+                        onClick={() => setBackdrop(style)}
+                        className="px-2 py-1 text-[11px] font-medium"
+                        style={{
+                          backgroundColor:
+                            backdrop === style ? "var(--bg-elevated)" : "var(--bg-surface)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -188,7 +198,7 @@ export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProp
         </button>
       </div>
 
-      {hasMask && viewMode === "split" && (
+      {hasResult && viewMode === "split" && (
         <div
           className="flex items-center gap-3 border-b px-3 py-1.5 text-[11px]"
           style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}

@@ -194,7 +194,7 @@ def _create_onnx_session(
 
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # Mem pattern reduz fragmentacao e pico de VRAM no decoder ASPP do BiRefNet (input fixo 1024x1024).
+    # Mem pattern reduz fragmentacao e pico de VRAM no decoder ASPP do BiRefNet (1024x1024).
     opts.enable_mem_pattern = True
 
     session: OnnxSessionLike = ort.InferenceSession(
@@ -223,7 +223,7 @@ class BiRefNetEngine:
         self._cuda_mem_limit_mb = cuda_mem_limit_mb
 
         if session is not None:
-            self._session: OnnxSessionLike = session
+            self._session: OnnxSessionLike | None = session
         else:
             expected = resolve_expected_sha256(
                 self._model_path,
@@ -243,7 +243,13 @@ class BiRefNetEngine:
 
     @property
     def active_providers(self) -> list[str]:
+        if self._session is None:
+            return []
         return list(self._session.get_providers())
+
+    def close(self) -> None:
+        self._session = None
+        gc.collect()
 
     def run(
         self,
@@ -256,6 +262,9 @@ class BiRefNetEngine:
         if job.operation != "remove_bg":
             msg = f"BiRefNetEngine suporta apenas 'remove_bg' (recebido: {job.operation!r})."
             raise UnsupportedOperationError(msg)
+        if self._session is None:
+            msg = "Sessao ONNX do BiRefNet ja foi encerrada."
+            raise RuntimeError(msg)
 
         tensor: NDArray[Any] | None = None
         raw_out: NDArray[Any] | None = None

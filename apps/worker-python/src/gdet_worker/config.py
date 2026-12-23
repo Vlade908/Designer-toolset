@@ -4,8 +4,20 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
-WorkerEngine = Literal["stub", "birefnet"]
+WorkerEngine = Literal["stub", "birefnet", "realesrgan", "gpu"]
 DeviceMode = Literal["auto", "cuda", "cpu"]
+
+
+def _parse_device(raw: str, name: str) -> DeviceMode:
+    val = raw.strip().lower()
+    if val not in {"auto", "cuda", "cpu"}:
+        msg = f"{name} invalido: {val!r}. Permitidos: auto, cuda, cpu."
+        raise ValueError(msg)
+    if val == "cuda":
+        return "cuda"
+    if val == "cpu":
+        return "cpu"
+    return "auto"
 
 
 @dataclass(frozen=True)
@@ -24,6 +36,11 @@ class WorkerConfig:
     birefnet_manifest_path: str
     birefnet_model_sha256: str | None
     birefnet_device: DeviceMode
+    realesrgan_model_path: str
+    realesrgan_model_sha256: str | None
+    realesrgan_device: DeviceMode
+    upscale_tile_size: int
+    upscale_tile_overlap: int
     ort_cuda_mem_limit_mb: int
     priority_stream: str = "jobs:priority"
     standard_stream: str = "jobs:standard"
@@ -33,24 +50,33 @@ class WorkerConfig:
     @classmethod
     def from_env(cls) -> WorkerConfig:
         raw_engine = os.getenv("WORKER_ENGINE", "stub").strip().lower()
-        if raw_engine not in {"stub", "birefnet"}:
-            msg = f"WORKER_ENGINE invalido: {raw_engine!r}. Permitidos: stub, birefnet."
+        engine_map: dict[str, WorkerEngine] = {
+            "stub": "stub",
+            "birefnet": "birefnet",
+            "realesrgan": "realesrgan",
+            "gpu": "gpu",
+        }
+        if raw_engine not in engine_map:
+            msg = (
+                f"WORKER_ENGINE invalido: {raw_engine!r}. "
+                "Permitidos: stub, birefnet, realesrgan, gpu."
+            )
             raise ValueError(msg)
-        engine: WorkerEngine = "birefnet" if raw_engine == "birefnet" else "stub"
+        engine = engine_map[raw_engine]
 
-        raw_device = os.getenv("BIREFNET_DEVICE", "auto").strip().lower()
-        if raw_device not in {"auto", "cuda", "cpu"}:
-            msg = f"BIREFNET_DEVICE invalido: {raw_device!r}. Permitidos: auto, cuda, cpu."
-            raise ValueError(msg)
-        device: DeviceMode = (
-            "cuda" if raw_device == "cuda" else ("cpu" if raw_device == "cpu" else "auto")
+        birefnet_device = _parse_device(os.getenv("BIREFNET_DEVICE", "auto"), "BIREFNET_DEVICE")
+        realesrgan_device = _parse_device(
+            os.getenv("REALESRGAN_DEVICE", "auto"), "REALESRGAN_DEVICE"
         )
 
         priority_weight = max(1, int(os.getenv("WFQ_PRIORITY_WEIGHT", "4")))
         standard_weight = max(1, int(os.getenv("WFQ_STANDARD_WEIGHT", "1")))
         delay_ms = max(0, int(os.getenv("STUB_STEP_DELAY_MS", "400")))
         mem_limit_mb = max(512, int(os.getenv("ORT_CUDA_MEM_LIMIT_MB", "5632")))
-        env_sha = os.getenv("BIREFNET_MODEL_SHA256", "").strip() or None
+
+        tile_size = min(512, max(64, int(os.getenv("UPSCALE_TILE_SIZE", "256"))))
+        raw_overlap = max(0, int(os.getenv("UPSCALE_TILE_OVERLAP", "32")))
+        tile_overlap = min(raw_overlap, tile_size // 2)
 
         return cls(
             worker_engine=engine,
@@ -69,7 +95,14 @@ class WorkerConfig:
             birefnet_manifest_path=os.getenv(
                 "BIREFNET_MANIFEST_PATH", "models/weights/manifest.sha256.json"
             ),
-            birefnet_model_sha256=env_sha,
-            birefnet_device=device,
+            birefnet_model_sha256=os.getenv("BIREFNET_MODEL_SHA256", "").strip() or None,
+            birefnet_device=birefnet_device,
+            realesrgan_model_path=os.getenv(
+                "REALESRGAN_MODEL_PATH", "models/weights/realesrgan/realesrgan_x4plus_fp16.onnx"
+            ),
+            realesrgan_model_sha256=os.getenv("REALESRGAN_MODEL_SHA256", "").strip() or None,
+            realesrgan_device=realesrgan_device,
+            upscale_tile_size=tile_size,
+            upscale_tile_overlap=tile_overlap,
             ort_cuda_mem_limit_mb=mem_limit_mb,
         )

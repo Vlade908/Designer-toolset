@@ -8,6 +8,9 @@ import {
 } from "./CanvasEngine";
 import {
   type AssetUploadResponse,
+  estimateUpscaleOutput,
+  getAssetDownloadUrl,
+  getAssetProxyUrl,
   getTransparentExportUrl,
   type JobResult,
   loadActiveAsset,
@@ -97,6 +100,16 @@ describe("sessionStorage active asset persistence", () => {
 
     const url = getTransparentExportUrl("src-1", "mask-2");
     expect(url).toBe("/api/v1/assets/src-1/export?maskAssetId=mask-2");
+    expect(getAssetProxyUrl("up-1", 1600)).toBe("/api/v1/assets/up-1/proxy?maxEdge=1600");
+    expect(getAssetDownloadUrl("up-1")).toBe("/api/v1/assets/up-1?download=1");
+
+    const okEst = estimateUpscaleOutput(1920, 1080, 2, 16);
+    expect(okEst.outWidth).toBe(3840);
+    expect(okEst.outHeight).toBe(2160);
+    expect(okEst.exceedsTier).toBe(false);
+
+    const badEst = estimateUpscaleOutput(1920, 1080, 4, 16);
+    expect(badEst.exceedsTier).toBe(true);
 
     const sampleResult: JobResult = {
       layerType: "mask",

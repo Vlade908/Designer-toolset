@@ -1,6 +1,6 @@
-# Override opcional para rodar o worker Python com GPU NVIDIA e BiRefNet ONNX FP16.
+# Override opcional para rodar o worker Python com GPU NVIDIA (BiRefNet + Real-ESRGAN LRU-1).
 # Uso:
-#   python infra/scripts/fetch_models.py birefnet
+#   python infra/scripts/fetch_models.py all
 #   docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml up --build
 
 services:
@@ -9,10 +9,14 @@ services:
       context: ../apps/worker-python
       dockerfile: Dockerfile.gpu
     environment:
-      WORKER_ENGINE: birefnet
+      WORKER_ENGINE: ${WORKER_ENGINE:-gpu}
       BIREFNET_MODEL_PATH: /models/birefnet/model_fp16.onnx
       BIREFNET_MANIFEST_PATH: /models/manifest.sha256.json
       BIREFNET_DEVICE: ${BIREFNET_DEVICE:-auto}
+      REALESRGAN_MODEL_PATH: /models/realesrgan/realesrgan_x4plus_fp16.onnx
+      REALESRGAN_DEVICE: ${REALESRGAN_DEVICE:-auto}
+      UPSCALE_TILE_SIZE: ${UPSCALE_TILE_SIZE:-256}
+      UPSCALE_TILE_OVERLAP: ${UPSCALE_TILE_OVERLAP:-32}
       ORT_CUDA_MEM_LIMIT_MB: ${ORT_CUDA_MEM_LIMIT_MB:-5632}
     volumes:
       - ../models/weights:/models:ro

@@ -135,9 +135,36 @@ export function getAssetUrl(assetId: string): string {
   return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}`;
 }
 
+export function getAssetDownloadUrl(assetId: string): string {
+  return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}?download=1`;
+}
+
+export function getAssetProxyUrl(assetId: string, maxEdge = 1600): string {
+  const safeEdge = Math.min(2048, Math.max(128, Math.round(maxEdge)));
+  return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}/proxy?maxEdge=${safeEdge}`;
+}
+
 export function getTransparentExportUrl(sourceAssetId: string, maskAssetId: string): string {
   const params = new URLSearchParams({ maskAssetId });
   return `${API_BASE}/api/v1/assets/${encodeURIComponent(sourceAssetId)}/export?${params.toString()}`;
+}
+
+export function estimateUpscaleOutput(
+  width: number,
+  height: number,
+  factor: number,
+  maxMegapixels: number,
+): { outWidth: number; outHeight: number; megapixels: number; exceedsTier: boolean } {
+  const outWidth = Math.max(0, Math.round(width * factor));
+  const outHeight = Math.max(0, Math.round(height * factor));
+  const totalPixels = outWidth * outHeight;
+  const megapixels = totalPixels / 1_000_000;
+  return {
+    outWidth,
+    outHeight,
+    megapixels,
+    exceedsTier: totalPixels > maxMegapixels * 1_000_000,
+  };
 }
 
 export function saveActiveResult(result: JobResult | null): void {

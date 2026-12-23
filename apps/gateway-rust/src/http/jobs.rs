@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::{
@@ -8,15 +9,85 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use futures::stream::{self, Stream, StreamExt};
+use serde_json::Value;
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
+use crate::config::TierPolicy;
 use crate::domain::models::{
     CreateJobRequest, CreateJobResponse, ExecutionMode, JobEvent, JobRecord, JobStatus,
     JobStatusResponse, LedgerState, Operation, QueueMessage,
 };
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
+
+/// Valida fator de escala e teto de megapixels de saída do upscale contra a política do tier
+/// antes de reservar qualquer crédito no ledger (zero hardcode).
+pub fn validate_upscale_request(
+    source_w: u32,
+    source_h: u32,
+    params: &HashMap<String, Value>,
+    policy: &TierPolicy,
+) -> Result<u8, AppError> {
+    let raw_factor = match params.get("scaleFactor") {
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| {
+                AppError::unprocessable(
+                    "UNSUPPORTED_SCALE_FACTOR",
+                    "errors.job.unsupportedScaleFactor",
+                    "scaleFactor inválido",
+                )
+            })?,
+        None => 2,
+    };
+
+    if !policy.allowed_upscale_factors.contains(&raw_factor) {
+        return Err(AppError::unprocessable(
+            "UNSUPPORTED_SCALE_FACTOR",
+            "errors.job.unsupportedScaleFactor",
+            "fator de escala não permitido para o tier atual",
+        ));
+    }
+
+    let factor_u32 = u32::from(raw_factor);
+    let out_w = source_w.checked_mul(factor_u32).ok_or_else(|| {
+        AppError::unprocessable(
+            "UPSCALE_OUTPUT_EXCEEDS_TIER",
+            "errors.job.upscaleExceedsTier",
+            "overflow ao calcular largura de saída do upscale",
+        )
+    })?;
+    let out_h = source_h.checked_mul(factor_u32).ok_or_else(|| {
+        AppError::unprocessable(
+            "UPSCALE_OUTPUT_EXCEEDS_TIER",
+            "errors.job.upscaleExceedsTier",
+            "overflow ao calcular altura de saída do upscale",
+        )
+    })?;
+    let out_pixels = out_w.checked_mul(out_h).ok_or_else(|| {
+        AppError::unprocessable(
+            "UPSCALE_OUTPUT_EXCEEDS_TIER",
+            "errors.job.upscaleExceedsTier",
+            "overflow ao calcular megapixels de saída",
+        )
+    })?;
+    let max_pixels = policy
+        .max_upscale_output_megapixels
+        .checked_mul(1_000_000)
+        .ok_or_else(|| AppError::internal("overflow em max_upscale_output_megapixels"))?;
+
+    if out_pixels > max_pixels {
+        return Err(AppError::unprocessable(
+            "UPSCALE_OUTPUT_EXCEEDS_TIER",
+            "errors.job.upscaleExceedsTier",
+            "resolução de saída excede o limite do tier atual",
+        ));
+    }
+
+    Ok(raw_factor)
+}
 
 pub async fn create_job(
     State(state): State<AppState>,
@@ -73,6 +144,10 @@ pub async fn create_job(
             "errors.asset.notFound",
             "sourceAssetId não encontrado",
         ));
+    }
+
+    if req.operation == Operation::Upscale {
+        let _ = validate_upscale_request(source.width, source.height, &req.params, policy)?;
     }
 
     let mask_object_key = if let Some(mask_id) = &req.mask_asset_id {
@@ -355,4 +430,58 @@ pub async fn job_events_sse(
 
     let combined = replay_stream.chain(live_stream);
     Ok(Sse::new(combined).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{QueueLane, QuotaPeriod};
+
+    fn policy(max_out_mp: u32) -> TierPolicy {
+        TierPolicy {
+            quota_period: QuotaPeriod::Daily,
+            quota_limit: 15,
+            max_upload_bytes: 15_728_640,
+            max_input_megapixels: 12,
+            max_upscale_output_megapixels: max_out_mp,
+            allowed_upscale_factors: vec![2, 4],
+            max_concurrent_jobs: 1,
+            queue_lane: QueueLane::Standard,
+            allowed_execution_modes: vec!["server".to_owned()],
+            local_web_gpu_enabled: false,
+            batch_jobs_enabled: false,
+            ownership_attestation_required_for_inpaint: true,
+        }
+    }
+
+    #[test]
+    fn validates_upscale_scale_factor_and_tier_megapixels() {
+        let free = policy(16);
+        let pro = policy(64);
+
+        let mut p2 = HashMap::new();
+        p2.insert("scaleFactor".to_owned(), Value::from(2));
+        let mut p4 = HashMap::new();
+        p4.insert("scaleFactor".to_owned(), Value::from(4));
+        let mut p8 = HashMap::new();
+        p8.insert("scaleFactor".to_owned(), Value::from(8));
+
+        // 1920x1080 = 2.07 MP -> 2x = 8.29 MP (ok free), 4x = 33.17 MP (bloqueia free, ok pro).
+        assert_eq!(validate_upscale_request(1920, 1080, &p2, &free).ok(), Some(2));
+        assert!(matches!(
+            validate_upscale_request(1920, 1080, &p4, &free),
+            Err(AppError::UnprocessableEntity {
+                code: "UPSCALE_OUTPUT_EXCEEDS_TIER",
+                ..
+            })
+        ));
+        assert_eq!(validate_upscale_request(1920, 1080, &p4, &pro).ok(), Some(4));
+        assert!(matches!(
+            validate_upscale_request(512, 512, &p8, &pro),
+            Err(AppError::UnprocessableEntity {
+                code: "UNSUPPORTED_SCALE_FACTOR",
+                ..
+            })
+        ));
+    }
 }

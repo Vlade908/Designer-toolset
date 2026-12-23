@@ -92,6 +92,21 @@ paths:
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
+  /api/v1/assets/{assetId}/proxy:
+    get:
+      summary: Retorna preview proxy redimensionado do asset para manter o CanvasEngine leve
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+        - name: maxEdge
+          in: query
+          required: false
+          schema: { type: integer, minimum: 128, maximum: 2048, default: 1600 }
+      responses:
+        "200":
+          description: PNG proxy redimensionado mantendo proporção
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
   /api/v1/assets/{assetId}/export:
     get:
       summary: Exporta PNG transparente em resolução original aplicando a máscara alpha no servidor

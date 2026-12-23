@@ -8,6 +8,7 @@ export interface ViewportTransform {
 
 export type CompareViewMode = "after" | "before" | "split";
 export type BackdropStyle = "checkerboard" | "dark" | "light";
+export type ResultLayerKind = "mask" | "raster";
 
 export function clampSplitPosition(value: number): number {
   return clampUnit(value);
@@ -95,6 +96,8 @@ export class CanvasEngine {
   private readonly ctx: CanvasRenderingContext2D | null;
   private proxyBitmap: ImageBitmap | null = null;
   private maskBitmap: ImageBitmap | null = null;
+  private resultRasterBitmap: ImageBitmap | null = null;
+  private resultLayerKind: ResultLayerKind | null = null;
   private compositeCanvas: HTMLCanvasElement | null = null;
   private checkerboardPattern: CanvasPattern | null = null;
   private viewMode: CompareViewMode = "after";
@@ -133,21 +136,36 @@ export class CanvasEngine {
     this.fitToScreen();
   }
 
-  public async setMaskFromUrl(url: string | null): Promise<void> {
-    if (!url) {
+  public async setResultLayer(
+    url: string | null,
+    kind: ResultLayerKind | null,
+  ): Promise<void> {
+    if (!url || !kind) {
+      this.resultLayerKind = null;
       this.replaceMaskBitmap(null);
+      this.replaceResultRasterBitmap(null);
       this.rebuildComposite();
       this.scheduleRender();
       return;
     }
+
     const response = await fetch(url);
     if (!response.ok) {
-      throw new Error(`mask fetch failed: ${response.status}`);
+      throw new Error(`result fetch failed: ${response.status}`);
     }
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
-    this.replaceMaskBitmap(bitmap);
-    this.rebuildComposite();
+
+    this.resultLayerKind = kind;
+    if (kind === "mask") {
+      this.replaceResultRasterBitmap(null);
+      this.replaceMaskBitmap(bitmap);
+      this.rebuildComposite();
+    } else {
+      this.replaceMaskBitmap(null);
+      this.compositeCanvas = null;
+      this.replaceResultRasterBitmap(bitmap);
+    }
     this.scheduleRender();
   }
 
@@ -168,8 +186,10 @@ export class CanvasEngine {
 
   public clear(): void {
     this.userInteracted = false;
+    this.resultLayerKind = null;
     this.replaceBitmap(null);
     this.replaceMaskBitmap(null);
+    this.replaceResultRasterBitmap(null);
     this.compositeCanvas = null;
     this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
     this.notifyZoom();
@@ -230,6 +250,7 @@ export class CanvasEngine {
     this.canvas.removeEventListener("wheel", this.handleWheel);
     this.replaceBitmap(null);
     this.replaceMaskBitmap(null);
+    this.replaceResultRasterBitmap(null);
     this.compositeCanvas = null;
   }
 
@@ -245,6 +266,13 @@ export class CanvasEngine {
       this.maskBitmap.close();
     }
     this.maskBitmap = next;
+  }
+
+  private replaceResultRasterBitmap(next: ImageBitmap | null): void {
+    if (this.resultRasterBitmap) {
+      this.resultRasterBitmap.close();
+    }
+    this.resultRasterBitmap = next;
   }
 
   private rebuildComposite(): void {
@@ -393,14 +421,20 @@ export class CanvasEngine {
     if (!this.proxyBitmap) return;
     const imgW = this.proxyBitmap.width;
     const imgH = this.proxyBitmap.height;
-    const hasComposite = Boolean(this.compositeCanvas);
+    const afterDrawable: CanvasImageSource | null =
+      this.resultLayerKind === "mask"
+        ? this.compositeCanvas
+        : this.resultLayerKind === "raster"
+          ? this.resultRasterBitmap
+          : null;
+    const hasAfter = afterDrawable !== null;
 
     ctx.save();
     ctx.translate(this.transform.offsetX, this.transform.offsetY);
     ctx.scale(this.transform.scale, this.transform.scale);
 
-    // Fundo discreto sob áreas transparentes quando existe máscara aplicada.
-    if (hasComposite && this.viewMode !== "before") {
+    // Fundo discreto sob áreas transparentes quando existe máscara alpha aplicada.
+    if (this.resultLayerKind === "mask" && hasAfter && this.viewMode !== "before") {
       if (this.backdropStyle === "checkerboard") {
         const pattern = this.getCheckerboardPattern(ctx);
         ctx.fillStyle = pattern ?? "#1c1c21";
@@ -412,26 +446,26 @@ export class CanvasEngine {
       ctx.fillRect(0, 0, imgW, imgH);
     }
 
-    if (!hasComposite || this.viewMode === "before") {
-      ctx.drawImage(this.proxyBitmap, 0, 0);
-    } else if (this.viewMode === "after" && this.compositeCanvas) {
-      ctx.drawImage(this.compositeCanvas, 0, 0);
-    } else if (this.viewMode === "split" && this.compositeCanvas) {
+    if (!hasAfter || this.viewMode === "before") {
+      ctx.drawImage(this.proxyBitmap, 0, 0, imgW, imgH);
+    } else if (this.viewMode === "after" && afterDrawable) {
+      ctx.drawImage(afterDrawable, 0, 0, imgW, imgH);
+    } else if (this.viewMode === "split" && afterDrawable) {
       const splitX = imgW * this.splitPosition;
       // Lado esquerdo: Antes (imagem original imutável)
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, splitX, imgH);
       ctx.clip();
-      ctx.drawImage(this.proxyBitmap, 0, 0);
+      ctx.drawImage(this.proxyBitmap, 0, 0, imgW, imgH);
       ctx.restore();
 
-      // Lado direito: Depois (composição com máscara alpha)
+      // Lado direito: Depois (máscara alpha composta ou raster upscalado em proxy)
       ctx.save();
       ctx.beginPath();
       ctx.rect(splitX, 0, imgW - splitX, imgH);
       ctx.clip();
-      ctx.drawImage(this.compositeCanvas, 0, 0);
+      ctx.drawImage(afterDrawable, 0, 0, imgW, imgH);
       ctx.restore();
 
       // Linha divisória nítida de alto contraste

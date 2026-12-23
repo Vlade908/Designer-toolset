@@ -10,7 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::domain::models::{AssetRecord, AssetUploadResponse};
-use crate::domain::sanitizer::{apply_alpha_mask_png, sanitize_image};
+use crate::domain::sanitizer::{apply_alpha_mask_png, downscale_png_proxy, sanitize_image};
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
 
@@ -151,10 +151,16 @@ pub async fn upload_asset(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AssetDownloadQuery {
+    pub download: Option<u8>,
+}
+
 pub async fn get_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(asset_id): Path<String>,
+    Query(query): Query<AssetDownloadQuery>,
 ) -> Result<Response, AppError> {
     let identity = resolve_identity(&headers, &state.config);
     let record = {
@@ -178,6 +184,29 @@ pub async fn get_asset(
     let content_type = HeaderValue::from_str(&record.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
 
+    if query.download == Some(1) {
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"gdet-asset.png\""),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+            ],
+            Body::from(bytes),
+        )
+            .into_response());
+    }
+
     Ok((
         StatusCode::OK,
         [
@@ -192,6 +221,72 @@ pub async fn get_asset(
             ),
         ],
         Body::from(bytes),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQuery {
+    pub max_edge: Option<u32>,
+}
+
+/// Gera preview proxy redimensionado de qualquer asset autorizado (ex.: imagem upscalada 4x)
+/// para manter baixo uso de RAM e 60 FPS no CanvasEngine.
+pub async fn get_asset_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(asset_id): Path<String>,
+    Query(query): Query<ProxyQuery>,
+) -> Result<Response, AppError> {
+    let identity = resolve_identity(&headers, &state.config);
+    let record = {
+        let guard = state.assets.read().await;
+        guard.get(&asset_id).cloned()
+    }
+    .ok_or_else(|| {
+        AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
+    })?;
+
+    if record.owner_subject != identity.subject || record.expires_at < Utc::now() {
+        return Err(AppError::not_found(
+            "ASSET_NOT_FOUND",
+            "errors.asset.notFound",
+            "asset não encontrado",
+        ));
+    }
+
+    let max_edge = query
+        .max_edge
+        .unwrap_or(state.config.proxy_max_edge_desktop)
+        .clamp(128, 2048);
+
+    let bytes = state.storage.get_object(&record.object_key).await?;
+    let _permit = state
+        .sanitizer_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::unavailable("processador de imagem sobrecarregado"))?;
+
+    let proxy = tokio::task::spawn_blocking(move || downscale_png_proxy(&bytes, max_edge))
+        .await
+        .map_err(|err| AppError::internal(format!("falha ao gerar proxy: {err}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from(proxy),
     )
         .into_response())
 }

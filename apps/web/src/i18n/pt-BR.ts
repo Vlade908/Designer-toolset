@@ -2,7 +2,7 @@ export const ptBR = {
   app: {
     brand: "Graphic Designer Essential Tools",
     shortBrand: "GDET",
-    phaseBadge: "Fase 1 · BiRefNet MIT",
+    phaseBadge: "Fase 2 · BiRefNet + Real-ESRGAN",
     themeToLight: "Tema claro",
     themeToDark: "Tema escuro",
   },
@@ -27,9 +27,11 @@ export const ptBR = {
   operations: {
     sectionTitle: "Operação",
     removeBg: "Remoção de Fundo (BiRefNet)",
-    upscale: "Upscale de Imagens",
+    upscale: "Upscale de Imagens (Real-ESRGAN)",
     inpaint: "Remoção de Objetos / Limpeza (Inpainting)",
     scaleLabel: "Fator de escala",
+    upscaleEstimate: "Saída estimada",
+    upscaleExceedsTierHint: "Excede o limite de megapixels do plano atual.",
     simulateFailure: "Simular falha do worker (testar estorno)",
     ownershipLabel:
       "Declaro ser titular ou possuir autorização legal para editar esta imagem e remover objetos/marcas.",
@@ -48,6 +50,7 @@ export const ptBR = {
     resultSummary: "Camada recebida",
     downloadCutout: "Baixar PNG transparente",
     downloadMask: "Baixar máscara alpha",
+    downloadUpscaled: "Baixar PNG upscalado",
     modelLabel: "Modelo",
     states: {
       queued: "Na fila",
@@ -94,6 +97,8 @@ export const ptBR = {
     "errors.job.missingIdempotencyKey": "Chave de idempotência ausente.",
     "errors.job.ownershipAttestationRequired": "Confirme a declaração de titularidade antes de executar.",
     "errors.job.invalidRoi": "Coordenadas ROI fora do intervalo válido [0, 1].",
+    "errors.job.unsupportedScaleFactor": "Fator de escala não permitido para o plano atual.",
+    "errors.job.upscaleExceedsTier": "A resolução final do upscale excede o limite do plano atual.",
     "errors.job.notFound": "Job não encontrado.",
     "errors.asset.notFound": "Asset não encontrado ou expirado.",
     "errors.quota.exceeded": "Cota ou concorrência máxima atingida para o plano atual.",

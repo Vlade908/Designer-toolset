@@ -22,6 +22,13 @@ MODELS: dict[str, dict[str, str]] = {
         "url": "https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model_fp16.onnx",
         "format": "onnx-fp16",
     },
+    "realesrgan": {
+        "repo": "othytenk/realesrgan-x4plus",
+        "license": "BSD-3-Clause",
+        "filename": "realesrgan/realesrgan_x4plus_fp16.onnx",
+        "url": "https://huggingface.co/othytenk/realesrgan-x4plus/resolve/main/realesrgan_x4plus_fp16.onnx",
+        "format": "onnx-fp16",
+    },
 }
 
 DEFAULT_WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "models" / "weights"
@@ -121,10 +128,11 @@ def fetch_model(key: str, weights_dir: Path) -> None:
 
 
 def main(argv: list[str]) -> int:
-    requested = argv[1:] if len(argv) > 1 else ["birefnet"]
+    raw = argv[1:] if len(argv) > 1 else ["birefnet"]
+    requested = list(MODELS.keys()) if "all" in raw else raw
     for key in requested:
         if key not in MODELS:
-            print(f"Modelo desconhecido: {key}. Opcoes: {', '.join(MODELS)}", file=sys.stderr)
+            print(f"Modelo desconhecido: {key}. Opcoes: all, {', '.join(MODELS)}", file=sys.stderr)
             return 2
         fetch_model(key, DEFAULT_WEIGHTS_DIR)
     return 0

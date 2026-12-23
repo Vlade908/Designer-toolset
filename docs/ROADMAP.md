@@ -32,30 +32,30 @@ flowchart LR
 
 ---
 
-## Fase 1 — MVP Vertical: Upload Sanitizado + Remoção de Fundo (`BiRefNet`) *(Em implementação — `feat/phase-1-remove-bg`)*
+## Fase 1 — MVP Vertical: Upload Sanitizado + Remoção de Fundo (`BiRefNet`) *(Concluída — `6af1aa4`)*
 
 **Objetivo:** Entregar o primeiro fluxo completo ponta a ponta em produção/staging (desktop e mobile) com camadas imutáveis, SSE resiliente e descarte imediato.
 
 | Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **1.1 Upload streaming + proxy + `DELETE` LGPD + Export PNG** | 0.4 | `apps/gateway-rust/src/http/assets.rs`, `domain/sanitizer.rs` | `POST /assets/upload`, `GET /assets/{id}`, `GET /assets/{id}/export?maskAssetId=...` (anti-IDOR) e `DELETE /assets/{id}` funcionando. | Implementado |
-| **1.2 Worker `remove_bg` com `BiRefNet` ONNX FP16 (MIT)** | 0.6 | `apps/worker-python/src/gdet_worker/engines/birefnet_engine.py`, `Dockerfile.gpu`, `infra/docker-compose.gpu.yml` | Gera máscara alpha não destrutiva preservando dimensões; SHA-256 verificado no startup; modo `stub` espelha contrato no CI; egress zero. | Implementado |
-| **1.3 Fila Redis Streams + SSE + Timeout Sweeper** | 0.5, 1.1 | `apps/gateway-rust/src/http/jobs.rs`, `adapters/queue.rs` | Eventos `queued/started/progress/completed/failed/cancelled`, replay `Last-Event-ID`, registro do asset de resultado e estorno em timeout. | Implementado |
-| **1.4 `CanvasEngine` v1 (Proxy + Máscara + Comparador)** | 0.2, 1.1 | `apps/web/src/canvas/`, `src/components/CanvasStage.tsx` | Proxy `1280px`/`2048px`; composição não destrutiva da máscara alpha; fundo xadrez/escuro/claro; Antes/Depois/Comparar; download PNG transparente. | Implementado |
-| **1.5 Persistência temporária móvel & UI utilitária** | 1.3, 1.4 | `apps/web/src/api/`, `src/App.tsx` | `asset`, `result` e `jobId` sobrevivem a reload; tema escuro/claro alto contraste; botão **Descartar agora**. | Implementado |
+| **1.1 Upload streaming + proxy + `DELETE` LGPD + Export PNG** | 0.4 | `apps/gateway-rust/src/http/assets.rs`, `domain/sanitizer.rs` | `POST /assets/upload`, `GET /assets/{id}`, `GET /assets/{id}/export?maskAssetId=...` (anti-IDOR) e `DELETE /assets/{id}` funcionando. | Concluído |
+| **1.2 Worker `remove_bg` com `BiRefNet` ONNX FP16 (MIT)** | 0.6 | `apps/worker-python/src/gdet_worker/engines/birefnet_engine.py`, `Dockerfile.gpu`, `infra/docker-compose.gpu.yml` | Gera máscara alpha não destrutiva preservando dimensões; SHA-256 verificado no startup; modo `stub` espelha contrato no CI; egress zero. (`511 ms` warm na RTX 4060 Ti.) | Concluído |
+| **1.3 Fila Redis Streams + SSE + Timeout Sweeper** | 0.5, 1.1 | `apps/gateway-rust/src/http/jobs.rs`, `adapters/queue.rs` | Eventos `queued/started/progress/completed/failed/cancelled`, replay `Last-Event-ID`, registro do asset de resultado e estorno em timeout. | Concluído |
+| **1.4 `CanvasEngine` v1 (Proxy + Máscara + Comparador)** | 0.2, 1.1 | `apps/web/src/canvas/`, `src/components/CanvasStage.tsx` | Proxy `1280px`/`2048px`; composição não destrutiva da máscara alpha; fundo xadrez/escuro/claro; Antes/Depois/Comparar; download PNG transparente. | Concluído |
+| **1.5 Persistência temporária móvel & UI utilitária** | 1.3, 1.4 | `apps/web/src/api/`, `src/App.tsx` | `asset`, `result` e `jobId` sobrevivem a reload; tema escuro/claro alto contraste; botão **Descartar agora**. | Concluído |
 
 ---
 
-## Fase 2 — Upscale de Imagens com Tiling + Filas Priority/Standard
+## Fase 2 — Upscale de Imagens com Tiling + Router LRU-1 *(Em implementação — `feat/phase-2-upscale`)*
 
-**Objetivo:** Adicionar Super Resolution (`2x` e `4x`) com proteção contra OOM/emendas e ativar a separação WFQ de filas para sustentabilidade SaaS.
+**Objetivo:** Adicionar Super Resolution (`2x` e `4x`) com `Real-ESRGAN` FP16 (`BSD-3-Clause`), tiling com overlap/blending Hann sem emendas e proteção contra OOM em GPU de 8 GB.
 
-| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **2.1 Motor de *tiling* com overlap + feathering** | 0.6, 1.2 | `apps/worker-python/src/gdet_worker/tiling.py` | `tile_size=512`, `tile_overlap=32`, blending linear/cosseno; teste automatizado confirma ausência de *seams* e progresso real por tile via SSE. | Médio (artefatos de cor/brilho nas junções de tiles). |
-| **2.2 Integração `Real-ESRGAN` (padrão) e `SwinIR` (opc.)** | 2.1 | `apps/worker-python/src/gdet_worker/engines/upscale.py` | Upscale `2x`/`4x` respeita teto de megapixels de saída do tier (`entitlements/me`); falha `CUDA OOM` estorna cota automaticamente. | Alto (latência elevada em 4x no `SwinIR` em GPU modesta). |
-| **2.3 Scheduler WFQ (`jobs:priority` : `jobs:standard`)** | 1.3 | `apps/gateway-rust/src/adapters/queue.rs`, `apps/worker-python/src/gdet_worker/scheduler.py` | Proporção configurável `4:1`; teste de carga prova baixa latência para `priority` sob pico de `standard` sem *starvation*. | Médio (coordenação multi-worker). |
-| **2.4 UI de Upscale + Limites dinâmicos de tier** | 2.2, 2.3 | `apps/web/src/components/tools/upscale/` | UI lê `allowedUpscaleFactors` e `maxUpscaleOutputMegapixels` de `/entitlements/me`; exibe estimativa de tamanho final e progresso por tiles. | Baixo. |
+| **2.1 Motor de *tiling* com overlap + janela Hann 2D** | 0.6, 1.2 | `apps/worker-python/src/gdet_worker/tiling.py` | `tile_size=256`, `tile_overlap=32`, blending raised-cosine sem emendas (`erro <= 1/255` em constante) e progresso real por tile via SSE. | Implementado |
+| **2.2 `RealEsrganEngine` FP16 + `MultiModelRouter` LRU-1** | 2.1 | `apps/worker-python/src/gdet_worker/engines/realesrgan_engine.py`, `router.py` | Upscale `2x`/`4x` preservando canal alpha; SHA-256 verificado; evicção LRU-1 entre `BiRefNet` e `Real-ESRGAN` em 8 GB VRAM. | Implementado |
+| **2.3 Validação de teto por tier + rota `/proxy`** | 1.3 | `apps/gateway-rust/src/http/jobs.rs`, `assets.rs`, `domain/sanitizer.rs` | Gateway rejeita `scaleFactor` inválido e saída acima de `maxUpscaleOutputMegapixels` antes da reserva no ledger; preview servido via `/proxy?maxEdge=1600`. | Implementado |
+| **2.4 UI de Upscale + Comparação Antes/Depois/Split** | 2.2, 2.3 | `apps/web/src/components/CanvasStage.tsx`, `src/App.tsx` | UI lê fatores/teto de `/entitlements/me`, exibe resolução estimada, compara proxy antes/depois/split e oferece download full-res. | Implementado |
 
 ---
 
