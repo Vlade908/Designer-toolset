@@ -1,0 +1,111 @@
+# ==============================================================================
+# Graphic Designer Essential Tools (gdet) — .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Contexto de IA: regras e snapshot são versionados; rascunhos locais NÃO.
+# ------------------------------------------------------------------------------
+.ai-context/local/*
+!.ai-context/local/.gitkeep
+
+# ------------------------------------------------------------------------------
+# Segredos, credenciais e variáveis de ambiente locais
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+secrets/
+credentials.json
+service-account*.json
+
+# ------------------------------------------------------------------------------
+# Rust (services/gateway)
+# ------------------------------------------------------------------------------
+/target/
+**/target/
+*.rs.bk
+*.pdb
+Cargo.lock.bak
+fuzz/artifacts/
+fuzz/corpus/
+
+# ------------------------------------------------------------------------------
+# Python (services/inference-worker)
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# ------------------------------------------------------------------------------
+# Frontend / Node (apps/web)
+# ------------------------------------------------------------------------------
+node_modules/
+apps/web/dist/
+apps/web/.vite/
+playwright-report/
+test-results/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# ------------------------------------------------------------------------------
+# Pesos de modelos de IA (nunca versionar binários grandes no Git)
+# ------------------------------------------------------------------------------
+*.onnx
+*.onnx.data
+*.pth
+*.pt
+*.safetensors
+*.ckpt
+*.bin
+*.engine
+*.trt
+models/weights/*
+!models/weights/.gitkeep
+
+# ------------------------------------------------------------------------------
+# Dados temporários, uploads, proxies, storage local e logs
+# ------------------------------------------------------------------------------
+tmp/
+temp/
+*.log
+*.tmp
+*.bak
+uploads/
+minio-data/
+redis-data/
+dump.rdb
+
+# ------------------------------------------------------------------------------
+# IDEs e Sistema Operacional
+# ------------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~

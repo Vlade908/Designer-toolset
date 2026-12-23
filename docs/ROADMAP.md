@@ -1,0 +1,97 @@
+# Roadmap e Plano de Implementação Faseado — `gdet`
+
+> Quebra em fases pequenas, testáveis e entregáveis do **Graphic Designer Essential Tools (`gdet`)**. Cada fase termina em um marco verificável sem exigir código especulativo de fases futuras.
+
+---
+
+## Visão Geral das Fases
+
+```mermaid
+flowchart LR
+    F0["Fase 0: Fundação, Governança & PoC"] --> F1["Fase 1: Upload + Remove BG"]
+    F1 --> F2["Fase 2: Upscale Tiled + Prioridade"]
+    F2 --> F3["Fase 3: Inpainting ROI + Mobile UX"]
+    F3 --> F4["Fase 4: WebGPU Local-First & Billing SaaS"]
+    F4 --> F5["Fase 5: Editor Multicamada Estilo Photoshop"]
+```
+
+---
+
+## Fase 0 — Fundação, Governança e PoC Técnica
+
+**Objetivo:** Estabelecer o esqueleto do monorepo, contratos compartilhados, ambiente local reprodutível, ledger atômico base e validação de segurança/GPU antes das features de produto.
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **0.1 Monorepo & Docker Compose local** | Governança atual | `docker-compose.yml`, `.env.example`, `services/gateway`, `services/inference-worker`, `apps/web` | `docker compose up` sobe gateway, worker stub, web, redis, postgres e minio saudáveis sem segredos commitados. | Médio (compatibilidade Docker/GPU no Windows/WSL2). |
+| **0.2 Contratos OpenAPI / JSON Schema + i18n base** | 0.1 | `contracts/`, `apps/web/src/i18n/` | Schemas de `/api/v1` e `Document` (`schemaVersion: "1.0"`) validados; checagem automática de zero strings hardcoded ativa. | Baixo. |
+| **0.3 Pipeline de CI (CPU/Stub) + SecOps** | 0.1 | `.github/workflows/ci.yml` | PR roda `clippy`, `ruff`, `mypy`, `tsc`, testes, `cargo audit/deny`, `pip-audit`, `npm audit` e Gitleaks. | Baixo. |
+| **0.4 PoC do sanitizador Rust + Storage TTL** | 0.1 | `services/gateway/src/adapters/image_*`, `storage_*` | Upload streaming bloqueia *image bomb*, remove 100% EXIF/GPS, gera proxy e expira no MinIO após TTL. | Médio (ajustar limites de RAM/semáforo em `spawn_blocking`). |
+| **0.5 PoC do Ledger Atômico + Entitlements Config** | 0.1 | `services/gateway/src/domain/ledger.rs`, migrations SQL | Teste concorrente com 10 chamadas e cota=1 reserva exatamente 1 job; `Idempotency-Key` evita duplicidade; falha estorna. | Médio (race conditions sob carga). |
+| **0.6 PoC isolada de VRAM (GPU fora do CI)** | 0.1 | `services/inference-worker/` | Benchmark inicial p50/p95/VRAM de `BiRefNet`, `Real-ESRGAN` tiled e `LaMa` ROI documentado com hashes SHA-256. | Alto (tamanhos de VRAM em GPU econômica tipo T4/L4). |
+
+---
+
+## Fase 1 — MVP Vertical: Upload Sanitizado + Remoção de Fundo (`BiRefNet`)
+
+**Objetivo:** Entregar o primeiro fluxo completo ponta a ponta em produção/staging (desktop e mobile) com camadas imutáveis, SSE resiliente e descarte imediato.
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **1.1 Upload streaming + proxy + `DELETE` LGPD** | 0.4 | `services/gateway/src/http/assets.rs` | `POST /assets/upload`, `GET /assets/{id}` (anti-IDOR) e `DELETE /assets/{id}` funcionando com headers seguros. | Baixo. |
+| **1.2 Worker `remove_bg` com `BiRefNet` (MIT)** | 0.6 | `services/inference-worker/engines/birefnet.py` | Gera máscara alpha não destrutiva preservando dimensões; modo `stub` espelha contrato no CI; egress zero validado. | Médio (qualidade de fios finos/transparência em borda). |
+| **1.3 Fila Redis Streams + SSE com `Last-Event-ID`** | 0.5, 1.1 | `services/gateway/src/http/jobs.rs`, `adapters/queue.rs` | Eventos `queued/started/progress/completed/failed` chegam em tempo real e sobrevivem a reconexão/reload. | Médio (buffer circular de replay e cleanup). |
+| **1.4 `CanvasEngine` v1 (Proxy + Comparador)** | 0.2, 1.1 | `apps/web/src/canvas/`, `src/document/` | Proxy `1280px` mobile / `2048px` desktop; pan/zoom 60 FPS fora do React; split slider antes/depois sobre fundo xadrez/preto/branco. | Médio (vazamento de `ImageBitmap` se não descartar). |
+| **1.5 Persistência temporária móvel & UI utilitária** | 1.3, 1.4 | `apps/web/src/api/`, `src/components/` | `jobId` sobrevive a troca de aba/bloqueio no celular; tema escuro/claro alto contraste; botão **Descartar Agora**. | Baixo. |
+
+---
+
+## Fase 2 — Upscale de Imagens com Tiling + Filas Priority/Standard
+
+**Objetivo:** Adicionar Super Resolution (`2x` e `4x`) com proteção contra OOM/emendas e ativar a separação WFQ de filas para sustentabilidade SaaS.
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **2.1 Motor de *tiling* com overlap + feathering** | 0.6, 1.2 | `services/inference-worker/tiling.py` | `tile_size=512`, `tile_overlap=32`, blending linear/cosseno; teste automatizado confirma ausência de *seams* e progresso real por tile via SSE. | Médio (artefatos de cor/brilho nas junções de tiles). |
+| **2.2 Integração `Real-ESRGAN` (padrão) e `SwinIR` (opc.)** | 2.1 | `services/inference-worker/engines/upscale.py` | Upscale `2x`/`4x` respeita teto de megapixels de saída do tier (`entitlements/me`); falha `CUDA OOM` estorna cota automaticamente. | Alto (latência elevada em 4x no `SwinIR` em GPU modesta). |
+| **2.3 Scheduler WFQ (`jobs:priority` : `jobs:standard`)** | 1.3 | `services/gateway/src/adapters/queue.rs`, `services/inference-worker/consumer.py` | Proporção configurável `4:1`; teste de carga prova baixa latência para `priority` sob pico de `standard` sem *starvation*. | Médio (coordenação multi-worker). |
+| **2.4 UI de Upscale + Limites dinâmicos de tier** | 2.2, 2.3 | `apps/web/src/components/tools/upscale/` | UI lê `allowedUpscaleFactors` e `maxUpscaleOutputMegapixels` de `/entitlements/me`; exibe estimativa de tamanho final e progresso por tiles. | Baixo. |
+
+---
+
+## Fase 3 — Remoção de Objetos / Limpeza (Inpainting ROI) + Touch UX Avançado
+
+**Objetivo:** Completar o MVP das 3 ferramentas com recorte ROI não destrutivo (`LaMa`), experiência de pintura excelente em celulares e blindagem legal completa.
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **3.1 Motor de máscara + Touch UX com Lupa (*Loupe*)** | 1.4 | `apps/web/src/canvas/brush.ts`, `touch.ts` | Pincel 1 dedo, pinch-to-zoom e pan 2 dedos; lupa deslocada acima do dedo; saída em coordenadas normalizadas `[0.0, 1.0]` e PNG binário. | Alto (precisão de gestos multi-touch em iOS Safari/Android Chrome). |
+| **3.2 Worker `inpaint` com `LaMa` ROI Crop-and-Composite** | 0.6, 1.3 | `services/inference-worker/engines/lama.py` | Recorta bounding box + `padding=128px`, alinha múltiplo de 8, devolve apenas camada `patch` com `offset` e `boundingBox`; pixels externos 100% intactos. | Médio (bordas visíveis em máscaras muito próximas à margem). |
+| **3.3 `ownershipAttestation` e Rate-Limit Reforçado** | 3.2 | `services/gateway/src/http/jobs.rs`, `apps/web/src/components/legal/` | API retorna `422` se `ownershipAttestation != true`; UI enquadra como "Remoção de Objetos / Limpeza (Inpainting)"; Termos e aviso LGPD publicados. | Baixo (alto impacto jurídico se negligenciado). |
+| **3.4 Auditoria Pré-Lançamento (DAST + Fuzz + E2E Mobile)** | 3.1–3.3 | `tests/`, `docs/SECURITY.md` | ZAP baseline sem achados altos, `cargo-fuzz` limpo, E2E Playwright verde em desktop e mobile, *kill switch* de tier `free` testado. | Médio. |
+
+---
+
+## Fase 4 — WebGPU Local-First Progressivo & Billing SaaS Freemium
+
+**Objetivo:** Reduzir drasticamente custo de GPU em servidor via processamento local opcional em desktops capazes e ativar monetização sustentável (`pro`).
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **4.1 Detector Heurístico + Runtime `local_webgpu`** | 1.4 | `apps/web/src/runtime/` | Fallback automático/silencioso para `"server"` quando `!navigator.gpu`, `deviceMemory < 4`, mobile ou erro/OOM/TDR; seletor manual disponível em desktop compatível. | Alto (fragmentação de drivers WebGPU e GPU TDR no Windows). |
+| **4.2 `BiRefNet-lite` ONNX + Cache OPFS** | 4.1 | `apps/web/src/runtime/webgpu/` | Download progressivo sob demanda com verificação de hash e cache OPFS; execução sem custo de servidor em desktops compatíveis. | Alto (tamanho do modelo/tempo de *cold start* e RAM no Safari). |
+| **4.3 Avaliação de Rust `ort` para pós-processamento** | 2.1, 4.1 | `services/gateway/` ou `crates/imgproc/` | Benchmark comparativo (CPU/latência) de blending de tiles/alpha em Rust vs. Python; adotar apenas se ganho medido justificar. | Médio. |
+| **4.4 Integração de Autenticação & Billing SaaS (`pro`)** | 0.5, 2.3 | `services/gateway/src/adapters/billing*`, `auth*` | Checkout, webhooks idempotentes, upgrade/downgrade automático do tier no ledger e ativação imediata da fila `jobs:priority`. | Médio (conformidade de gateway de pagamento com política de inpainting). |
+| **4.5 Processamento em Lote (Batch) para `pro`** | 4.4 | `services/gateway/`, `apps/web/` | Submissão controlada de múltiplos arquivos respeitando concorrência e cota atômica do ledger. | Médio. |
+
+---
+
+## Fase 5 — Evolução para Editor de Composição em Camadas (Estilo Photoshop)
+
+**Objetivo:** Expandir o mesmo schema `Document` (`schemaVersion: "1.0"`) e `CanvasEngine` para composição profissional multicamada sem reescrever o backend de IA.
+
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| :--- | :--- | :--- | :--- | :--- |
+| **5.1 Painel de Camadas & Composição Completa** | 1.4, 3.2 | `apps/web/src/canvas/compositor.ts`, `src/document/` | Reordenação, visibilidade, opacidade, `blendMode` (`normal`, `multiply`, `screen`, `overlay` etc.) e transformação afim em tempo real. | Médio (performance de blend modes em várias camadas mobile). |
+| **5.2 Camadas de Texto e Ajustes Não Destrutivos** | 5.1 | `apps/web/src/document/`, `src/canvas/` | Uso nativo dos tipos `text` e `adjustment` já previstos no schema (`exposure`, `contrast`, `saturation`, fontes web). | Médio (renderização consistente entre canvas e exportação final). |
+| **5.3 Histórico Avançado & Projeto Local/Nuvem (`studio`)** | 5.1, 4.4 | `apps/web/src/document/history.ts`, `services/gateway/` | Undo/redo em árvore/pilha com compactação, exportação de projeto `.gdet` (JSON + assets) e opção opt-in de salvamento persistente para planos pagos. | Médio (mudança de modelo de privacidade: persistência **estritamente opt-in**). |
