@@ -240,17 +240,26 @@ impl ObjectStorage for S3Storage {
     }
 
     async fn health_check(&self) -> Result<(), AppError> {
-        let url = format!("{}/minio/health/live", self.endpoint);
+        let uri = format!("/{}", self.bucket);
+        let url = format!("{}{uri}", self.endpoint);
+        let payload_hash = sha256_hex(b"");
+        let (auth, amz_date, hash) = self.sign_headers("HEAD", &uri, &payload_hash, None)?;
         let resp = self
             .client
-            .get(url)
+            .head(url)
+            .header("x-amz-content-sha256", hash)
+            .header("x-amz-date", amz_date)
+            .header("Authorization", auth)
             .send()
             .await
             .map_err(|err| AppError::unavailable(format!("storage indisponível: {err}")))?;
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(AppError::unavailable("storage não está saudável"))
+            Err(AppError::unavailable(format!(
+                "storage retornou status {} no healthcheck",
+                resp.status()
+            )))
         }
     }
 }

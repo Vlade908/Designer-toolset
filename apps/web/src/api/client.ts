@@ -128,6 +128,7 @@ export interface JobEventMessage {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
 const ACTIVE_JOB_STORAGE_KEY = "gdet:activeJobId";
+const ACTIVE_ASSET_STORAGE_KEY = "gdet:activeAsset";
 
 export function saveActiveJobId(jobId: string | null): void {
   try {
@@ -144,6 +145,43 @@ export function saveActiveJobId(jobId: string | null): void {
 export function loadActiveJobId(): string | null {
   try {
     return window.sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveAsset(asset: AssetUploadResponse | null): void {
+  try {
+    if (asset) {
+      window.sessionStorage.setItem(ACTIVE_ASSET_STORAGE_KEY, JSON.stringify(asset));
+    } else {
+      window.sessionStorage.removeItem(ACTIVE_ASSET_STORAGE_KEY);
+    }
+  } catch {
+    // sessionStorage pode estar indisponível em navegação privada restrita.
+  }
+}
+
+export function loadActiveAsset(): AssetUploadResponse | null {
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_ASSET_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AssetUploadResponse>;
+    if (
+      !parsed ||
+      typeof parsed.assetId !== "string" ||
+      typeof parsed.proxyUrl !== "string" ||
+      typeof parsed.expiresAt !== "string"
+    ) {
+      window.sessionStorage.removeItem(ACTIVE_ASSET_STORAGE_KEY);
+      return null;
+    }
+    const expiresMs = Date.parse(parsed.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      window.sessionStorage.removeItem(ACTIVE_ASSET_STORAGE_KEY);
+      return null;
+    }
+    return parsed as AssetUploadResponse;
   } catch {
     return null;
   }

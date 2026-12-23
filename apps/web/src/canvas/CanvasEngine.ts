@@ -12,6 +12,28 @@ export function clampUnit(value: number): number {
 }
 
 /**
+ * Calcula escala uniforme e centralização para exibir a imagem inteira sem corte nem distorção.
+ */
+export function computeFitTransform(
+  viewportWidth: number,
+  viewportHeight: number,
+  imageWidth: number,
+  imageHeight: number,
+  padding = 16,
+): ViewportTransform {
+  if (viewportWidth <= 0 || viewportHeight <= 0 || imageWidth <= 0 || imageHeight <= 0) {
+    return { scale: 1, offsetX: 0, offsetY: 0 };
+  }
+  const safePadding = Math.min(padding, viewportWidth / 4, viewportHeight / 4);
+  const availW = Math.max(1, viewportWidth - safePadding * 2);
+  const availH = Math.max(1, viewportHeight - safePadding * 2);
+  const scale = Math.min(availW / imageWidth, availH / imageHeight, 4);
+  const offsetX = (viewportWidth - imageWidth * scale) / 2;
+  const offsetY = (viewportHeight - imageHeight * scale) / 2;
+  return { scale, offsetX, offsetY };
+}
+
+/**
  * Converte coordenadas de tela (relativas ao elemento canvas) para espaço normalizado [0.0, 1.0].
  * Independe da resolução do proxy exibido localmente (ADR-0007).
  */
@@ -66,6 +88,9 @@ export class CanvasEngine {
   private readonly ctx: CanvasRenderingContext2D | null;
   private proxyBitmap: ImageBitmap | null = null;
   private transform: ViewportTransform = { scale: 1, offsetX: 0, offsetY: 0 };
+  private viewportWidth = 0;
+  private viewportHeight = 0;
+  private userInteracted = false;
   private isDragging = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
@@ -89,43 +114,63 @@ export class CanvasEngine {
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
     this.replaceBitmap(bitmap);
+    this.userInteracted = false;
+    this.resize();
     this.fitToScreen();
   }
 
   public clear(): void {
+    this.userInteracted = false;
     this.replaceBitmap(null);
+    this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
+    this.notifyZoom();
     this.scheduleRender();
   }
 
   public fitToScreen(): void {
-    if (!this.proxyBitmap) {
+    this.userInteracted = false;
+    if (!this.proxyBitmap || this.viewportWidth <= 0 || this.viewportHeight <= 0) {
       this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
       this.notifyZoom();
       this.scheduleRender();
       return;
     }
-    const rect = this.canvas.getBoundingClientRect();
-    const pad = 24;
-    const availW = Math.max(1, rect.width - pad * 2);
-    const availH = Math.max(1, rect.height - pad * 2);
-    const scale = Math.min(availW / this.proxyBitmap.width, availH / this.proxyBitmap.height, 4);
-    const offsetX = (rect.width - this.proxyBitmap.width * scale) / 2;
-    const offsetY = (rect.height - this.proxyBitmap.height * scale) / 2;
-    this.transform = { scale, offsetX, offsetY };
+    this.transform = computeFitTransform(
+      this.viewportWidth,
+      this.viewportHeight,
+      this.proxyBitmap.width,
+      this.proxyBitmap.height,
+      16,
+    );
     this.notifyZoom();
     this.scheduleRender();
   }
 
-  public resize(): void {
-    const rect = this.canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const nextW = Math.max(1, Math.round(rect.width * dpr));
-    const nextH = Math.max(1, Math.round(rect.height * dpr));
+  public resize(cssWidth?: number, cssHeight?: number): void {
+    const parent = this.canvas.parentElement;
+    const width = cssWidth ?? (parent ? parent.clientWidth : this.canvas.getBoundingClientRect().width);
+    const height = cssHeight ?? (parent ? parent.clientHeight : this.canvas.getBoundingClientRect().height);
+    if (width <= 0 || height <= 0) return;
+
+    this.viewportWidth = width;
+    this.viewportHeight = height;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const nextW = Math.max(1, Math.round(width * dpr));
+    const nextH = Math.max(1, Math.round(height * dpr));
+
     if (this.canvas.width !== nextW || this.canvas.height !== nextH) {
       this.canvas.width = nextW;
       this.canvas.height = nextH;
     }
-    this.scheduleRender();
+    this.canvas.style.width = `${width}px`;
+    this.canvas.style.height = `${height}px`;
+
+    if (this.proxyBitmap && !this.userInteracted) {
+      this.fitToScreen();
+    } else {
+      this.scheduleRender();
+    }
   }
 
   public dispose(): void {
@@ -185,6 +230,7 @@ export class CanvasEngine {
     const dy = event.clientY - this.lastPointerY;
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
+    this.userInteracted = true;
     this.transform.offsetX += dx;
     this.transform.offsetY += dy;
     this.scheduleRender();
@@ -217,6 +263,7 @@ export class CanvasEngine {
   }
 
   private zoomAround(cx: number, cy: number, factor: number): void {
+    this.userInteracted = true;
     const nextScale = Math.min(8, Math.max(0.1, this.transform.scale * factor));
     const ratio = nextScale / this.transform.scale;
     this.transform.offsetX = cx - (cx - this.transform.offsetX) * ratio;
@@ -241,13 +288,12 @@ export class CanvasEngine {
 
   private render(): void {
     const ctx = this.ctx;
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = this.canvas.width / dpr;
-    const height = this.canvas.height / dpr;
+    if (!ctx || this.viewportWidth <= 0 || this.viewportHeight <= 0) return;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    const scaleX = this.canvas.width / this.viewportWidth;
+    const scaleY = this.canvas.height / this.viewportHeight;
+    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+    ctx.clearRect(0, 0, this.viewportWidth, this.viewportHeight);
 
     if (!this.proxyBitmap) return;
     ctx.save();

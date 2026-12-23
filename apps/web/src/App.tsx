@@ -12,8 +12,10 @@ import {
   type JobResult,
   type JobStatus,
   type LedgerState,
+  loadActiveAsset,
   loadActiveJobId,
   type Operation,
+  saveActiveAsset,
   saveActiveJobId,
   subscribeJobEvents,
   uploadAsset,
@@ -110,6 +112,10 @@ export function App() {
 
   useEffect(() => {
     void refreshEntitlements();
+    const persistedAsset = loadActiveAsset();
+    if (persistedAsset) {
+      setAsset(persistedAsset);
+    }
     const persistedJobId = loadActiveJobId();
     if (persistedJobId) {
       void getJob(persistedJobId)
@@ -147,6 +153,7 @@ export function App() {
     setUploading(true);
     try {
       const uploaded = await uploadAsset(file);
+      saveActiveAsset(uploaded);
       setAsset(uploaded);
     } catch (err) {
       setErrorText(
@@ -163,7 +170,11 @@ export function App() {
     setErrorText(null);
     try {
       await deleteAsset(asset.assetId);
+      unsubscribeRef.current?.();
+      saveActiveAsset(null);
+      saveActiveJobId(null);
       setAsset(null);
+      setJob(null);
       setNotice(messages.upload.discarded);
     } catch (err) {
       setErrorText(
@@ -173,6 +184,11 @@ export function App() {
       setDiscarding(false);
     }
   };
+
+  const handleProxyError = useCallback(() => {
+    saveActiveAsset(null);
+    setAsset(null);
+  }, []);
 
   const handleRunJob = async () => {
     if (!asset) return;
@@ -555,7 +571,7 @@ export function App() {
           )}
         </aside>
 
-        <CanvasStage proxyUrl={asset?.proxyUrl ?? null} />
+        <CanvasStage proxyUrl={asset?.proxyUrl ?? null} onProxyError={handleProxyError} />
       </main>
     </div>
   );

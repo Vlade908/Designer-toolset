@@ -1,6 +1,16 @@
-import { describe, expect, it } from "vitest";
-import { clampUnit, normalizedRoiToPixels, screenToNormalized } from "./CanvasEngine";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  clampUnit,
+  computeFitTransform,
+  normalizedRoiToPixels,
+  screenToNormalized,
+} from "./CanvasEngine";
+import { type AssetUploadResponse, loadActiveAsset, saveActiveAsset } from "../api/client";
 import { ptBR } from "../i18n/pt-BR";
+
+afterEach(() => {
+  window.sessionStorage.clear();
+});
 
 describe("CanvasEngine normalized coordinate helpers", () => {
   it("clamps coordinates strictly to [0, 1]", () => {
@@ -19,6 +29,56 @@ describe("CanvasEngine normalized coordinate helpers", () => {
   it("projects normalized ROI onto original full resolution pixels", () => {
     const box = normalizedRoiToPixels({ x: 0.25, y: 0.5, width: 0.5, height: 0.25 }, 4000, 2000);
     expect(box).toEqual({ x: 1000, y: 1000, width: 2000, height: 500 });
+  });
+
+  it("fits landscape and portrait images cleanly in desktop and mobile viewports", () => {
+    const cases = [
+      { vw: 960, vh: 540, iw: 1920, ih: 1080 },
+      { vw: 960, vh: 540, iw: 1080, ih: 1920 },
+      { vw: 360, vh: 320, iw: 1920, ih: 1080 },
+      { vw: 360, vh: 320, iw: 1080, ih: 1920 },
+    ];
+    for (const c of cases) {
+      const t = computeFitTransform(c.vw, c.vh, c.iw, c.ih, 16);
+      const drawnW = c.iw * t.scale;
+      const drawnH = c.ih * t.scale;
+      expect(drawnW / drawnH).toBeCloseTo(c.iw / c.ih, 5);
+      expect(t.offsetX).toBeGreaterThanOrEqual(0);
+      expect(t.offsetY).toBeGreaterThanOrEqual(0);
+      expect(t.offsetX + drawnW).toBeLessThanOrEqual(c.vw + 0.001);
+      expect(t.offsetY + drawnH).toBeLessThanOrEqual(c.vh + 0.001);
+    }
+  });
+});
+
+describe("sessionStorage active asset persistence", () => {
+  const sampleAsset = (expiresAt: string): AssetUploadResponse => ({
+    assetId: "ast-123",
+    mimeType: "image/png",
+    width: 1200,
+    height: 800,
+    sha256: "a".repeat(64),
+    proxyUrl: "/api/v1/assets/proxy-123",
+    proxyWidth: 1200,
+    proxyHeight: 800,
+    metadataStripped: true,
+    expiresAt,
+  });
+
+  it("persists and restores a non-expired asset", () => {
+    const future = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const asset = sampleAsset(future);
+    saveActiveAsset(asset);
+    expect(loadActiveAsset()).toEqual(asset);
+
+    saveActiveAsset(null);
+    expect(loadActiveAsset()).toBeNull();
+  });
+
+  it("drops expired assets automatically on load", () => {
+    const past = new Date(Date.now() - 1000).toISOString();
+    saveActiveAsset(sampleAsset(past));
+    expect(loadActiveAsset()).toBeNull();
   });
 });
 

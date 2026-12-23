@@ -4,28 +4,39 @@ import { messages } from "../i18n";
 
 interface CanvasStageProps {
   proxyUrl: string | null;
+  onProxyError?: () => void;
 }
 
-export function CanvasStage({ proxyUrl }: CanvasStageProps) {
+export function CanvasStage({ proxyUrl, onProxyError }: CanvasStageProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CanvasEngine | null>(null);
+  const onProxyErrorRef = useRef(onProxyError);
+  onProxyErrorRef.current = onProxyError;
   const [zoomPercent, setZoomPercent] = useState(100);
 
   useEffect(() => {
+    const container = containerRef.current;
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!container || !canvas) return;
     const engine = new CanvasEngine(canvas, (zoom) => {
       setZoomPercent(zoom);
     });
     engineRef.current = engine;
-    engine.resize();
+
+    const syncSize = () => {
+      engine.resize(container.clientWidth, container.clientHeight);
+    };
+    syncSize();
 
     const observer = new ResizeObserver(() => {
-      engine.resize();
+      syncSize();
     });
-    observer.observe(canvas);
+    observer.observe(container);
+    window.addEventListener("resize", syncSize);
 
     return () => {
+      window.removeEventListener("resize", syncSize);
       observer.disconnect();
       engine.dispose();
       engineRef.current = null;
@@ -39,9 +50,15 @@ export function CanvasStage({ proxyUrl }: CanvasStageProps) {
       engine.clear();
       return;
     }
+    let cancelled = false;
     void engine.setProxyFromUrl(proxyUrl).catch(() => {
+      if (cancelled) return;
       engine.clear();
+      onProxyErrorRef.current?.();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [proxyUrl]);
 
   return (
@@ -76,11 +93,11 @@ export function CanvasStage({ proxyUrl }: CanvasStageProps) {
         </button>
       </div>
 
-      <div className="relative flex-1 overflow-hidden">
+      <div ref={containerRef} className="relative flex-1 min-h-[300px] overflow-hidden">
         <canvas
           ref={canvasRef}
           aria-label={messages.canvas.ariaLabel}
-          className="h-full w-full block cursor-grab active:cursor-grabbing"
+          className="absolute inset-0 block cursor-grab active:cursor-grabbing"
           style={{ touchAction: "none" }}
         />
         {!proxyUrl && (

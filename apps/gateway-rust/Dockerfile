@@ -1,7 +1,7 @@
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /build
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && printf "fn main() {}\n" > src/main.rs && cargo build --release && rm -rf src
 
 COPY src ./src
