@@ -9,13 +9,13 @@ Browser (apps/web: Vite + React + TS + Tailwind + CanvasEngine fora do React)
    │  ├─ [Fase 1–3 padrão | Fallback sempre] HTTPS + SSE (Last-Event-ID)
    │  └─ [Fase 4 opcional] Local-First WebGPU (onnxruntime-web + OPFS)
    ▼
-Rust Gateway (services/gateway: Axum + Tokio + Tower)
+Rust Gateway (apps/gateway-rust: Axum + Tokio + Tower)
    │  • Auth/Sessão, Rate Limit, Entitlements & Ledger Atômico
    │  • Validação magic bytes + teto pixels + re-encoding limpo (strip EXIF/GPS/XMP)
    │  • Storage Efêmero S3-compatível (MinIO local / R2 ou S3 prod, TTL 30 min)
    │  • Fila Redis Streams (ou NATS JetStream): jobs:priority & jobs:standard (WFQ 4:1)
    ▼
-Python Worker Isolado (services/inference-worker: non-root, RO rootfs, ZERO egress)
+Python Worker Isolado (apps/worker-python: non-root, RO rootfs, ZERO egress)
    • Consome apenas artefatos sanitizados; pesos SHA-256 verificados em startup
    • BiRefNet (MIT) | Real-ESRGAN (BSD-3) / SwinIR (Apache-2.0) | LaMa (Apache-2.0)
    • Salva máscara alpha / tiles / patch ROI no storage efêmero + publica eventos
@@ -41,6 +41,7 @@ Python Worker Isolado (services/inference-worker: non-root, RO rootfs, ZERO egre
 | `POST /api/v1/assets/upload` | Upload streaming + sanitização + proxy | Magic bytes, teto MP/MB, strip EXIF/GPS |
 | `POST /api/v1/jobs` | Enfileira job e reserva cota no ledger | `Idempotency-Key` obrigatório; `202 Accepted`; `ownershipAttestation` p/ `inpaint` |
 | `GET /api/v1/jobs/{jobId}` | Hidratação após troca de aba/bloqueio | Verifica `owner_subject` (anti-IDOR) |
+| `DELETE /api/v1/jobs/{jobId}` | Cancelamento do job com estorno automático | Sinaliza `job:cancel:{jobId}` e converte `reserved -> refunded` |
 | `GET /api/v1/jobs/{jobId}/events` | Stream SSE de progresso/resultado | Reconexão via `Last-Event-ID`; eventos `queued`/`started`/`progress`/`completed`/`failed` |
 | `GET /api/v1/assets/{assetId}` | Download autorizado / URL assinada curta | `Cache-Control: private, no-store`, `nosniff` |
 | `DELETE /api/v1/assets/{assetId}` | Descarte imediato pelo usuário (LGPD) | Remove original, proxy e derivados do dono |

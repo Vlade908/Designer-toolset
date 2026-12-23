@@ -1,0 +1,300 @@
+openapi: 3.1.0
+info:
+  title: Graphic Designer Essential Tools (GDET) API
+  version: 0.1.0
+  description: >
+    Contrato mínimo da Fase 0 (`/api/v1`) para upload sanitizado, cotas freemium,
+    criação/cancelamento de jobs assíncronos e streaming SSE com `Last-Event-ID`.
+servers:
+  - url: http://localhost:8080
+    description: Gateway Rust local
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Processo saudável
+
+  /readyz:
+    get:
+      summary: Readiness probe (verifica Redis e Storage)
+      responses:
+        "200":
+          description: Dependências saudáveis
+        "503":
+          description: Uma ou mais dependências indisponíveis
+
+  /api/v1/entitlements/me:
+    get:
+      summary: Retorna tier atual, saldo de cota e limites configurados
+      responses:
+        "200":
+          description: Entitlements do sujeito atual
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntitlementsResponse"
+
+  /api/v1/assets/upload:
+    post:
+      summary: Upload streaming com validação de magic bytes, teto de pixels e re-encoding sem EXIF
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                purpose:
+                  type: string
+                  enum: [source, mask]
+                  default: source
+      responses:
+        "201":
+          description: Asset sanitizado e proxy criados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssetUploadResponse"
+        "413":
+          $ref: "#/components/responses/ErrorResponse"
+        "415":
+          $ref: "#/components/responses/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/assets/{assetId}:
+    get:
+      summary: Download autorizado do asset (anti-IDOR)
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      responses:
+        "200":
+          description: Conteúdo binário do asset com Cache-Control private, no-store
+          headers:
+            X-Content-Type-Options:
+              schema: { type: string, const: nosniff }
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+    delete:
+      summary: Descarte imediato do asset e derivados (LGPD art. 18, VI)
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      responses:
+        "204":
+          description: Removido com sucesso
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/jobs:
+    post:
+      summary: Cria job assíncrono com reserva atômica de cota no ledger
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateJobRequest"
+      responses:
+        "202":
+          description: Job aceito e enfileirado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateJobResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/jobs/{jobId}:
+    get:
+      summary: Consulta e hidratação do estado atual do job
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Estado do job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobStatusResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+    delete:
+      summary: Solicita cancelamento do job e dispara estorno automático da cota reservada
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Job cancelado (ou já finalizado) com estado atualizado do ledger
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobStatusResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/jobs/{jobId}/events:
+    get:
+      summary: Stream Server-Sent Events (SSE) com replay via Last-Event-ID
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stream SSE (`job.queued`, `job.started`, `job.progress`, `job.completed`, `job.failed`, `job.cancelled`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+components:
+  parameters:
+    AssetId:
+      name: assetId
+      in: path
+      required: true
+      schema: { type: string }
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    ErrorResponse:
+      description: Erro padronizado da API
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, messageKey, requestId]
+                properties:
+                  code: { type: string }
+                  messageKey: { type: string }
+                  requestId: { type: string }
+                  details: { type: object }
+
+  schemas:
+    NormalizedRoi:
+      type: object
+      required: [x, y, width, height]
+      properties:
+        x: { type: number, minimum: 0, maximum: 1 }
+        y: { type: number, minimum: 0, maximum: 1 }
+        width: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        height: { type: number, exclusiveMinimum: 0, maximum: 1 }
+
+    EntitlementsResponse:
+      type: object
+      required: [subjectType, tier, quota, limits, queueLane, features]
+      properties:
+        subjectType: { type: string }
+        tier: { type: string, enum: [free, pro, studio] }
+        quota:
+          type: object
+          required: [period, limit, used, reserved, remaining, resetAt]
+          properties:
+            period: { type: string, enum: [daily, monthly] }
+            limit: { type: integer }
+            used: { type: integer }
+            reserved: { type: integer }
+            remaining: { type: integer }
+            resetAt: { type: string, format: date-time }
+        limits:
+          type: object
+          properties:
+            maxUploadBytes: { type: integer }
+            maxInputMegapixels: { type: integer }
+            maxUpscaleOutputMegapixels: { type: integer }
+            allowedUpscaleFactors:
+              type: array
+              items: { type: integer }
+            allowedExecutionModes:
+              type: array
+              items: { type: string }
+        queueLane: { type: string, enum: [priority, standard] }
+        features: { type: object }
+
+    AssetUploadResponse:
+      type: object
+      required: [assetId, mimeType, width, height, sha256, proxyUrl, proxyWidth, proxyHeight, metadataStripped, expiresAt]
+      properties:
+        assetId: { type: string }
+        mimeType: { type: string }
+        width: { type: integer }
+        height: { type: integer }
+        sha256: { type: string }
+        proxyUrl: { type: string }
+        proxyWidth: { type: integer }
+        proxyHeight: { type: integer }
+        metadataStripped: { type: boolean }
+        expiresAt: { type: string, format: date-time }
+
+    CreateJobRequest:
+      type: object
+      required: [operation, sourceAssetId]
+      properties:
+        operation: { type: string, enum: [remove_bg, upscale, inpaint] }
+        executionMode: { type: string, enum: [server, local_webgpu, auto], default: auto }
+        sourceAssetId: { type: string }
+        maskAssetId: { type: string }
+        normalizedRoi: { $ref: "#/components/schemas/NormalizedRoi" }
+        params: { type: object }
+        ownershipAttestation: { type: boolean }
+
+    CreateJobResponse:
+      type: object
+      required: [jobId, status, queueLane, effectiveExecutionMode, ledgerEntryId, eventsUrl, expiresAt]
+      properties:
+        jobId: { type: string }
+        status: { type: string }
+        queueLane: { type: string, enum: [priority, standard] }
+        effectiveExecutionMode: { type: string, enum: [server, local_webgpu] }
+        ledgerEntryId: { type: string }
+        eventsUrl: { type: string }
+        expiresAt: { type: string, format: date-time }
+
+    JobStatusResponse:
+      type: object
+      required: [jobId, operation, status, stage, percent, queueLane, ledgerEntryId, ledgerState, expiresAt]
+      properties:
+        jobId: { type: string }
+        operation: { type: string, enum: [remove_bg, upscale, inpaint] }
+        status: { type: string, enum: [queued, started, progress, completed, failed, cancelled] }
+        stage: { type: string }
+        percent: { type: integer, minimum: 0, maximum: 100 }
+        queueLane: { type: string, enum: [priority, standard] }
+        ledgerEntryId: { type: string }
+        ledgerState: { type: string, enum: [reserved, committed, refunded] }
+        errorCode: { type: ["string", "null"] }
+        result: { type: ["object", "null"] }
+        expiresAt: { type: string, format: date-time }

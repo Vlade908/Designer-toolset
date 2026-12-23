@@ -1,0 +1,140 @@
+name: gdet-local
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    networks:
+      - gdet-internal
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+    volumes:
+      - minio-data:/data
+    networks:
+      - gdet-internal
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - gdet-internal
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "${S3_ACCESS_KEY:-minioadmin}" "${S3_SECRET_KEY:-minioadmin}"
+        mc mb --ignore-existing local/${S3_BUCKET:-gdet-ephemeral}
+        mc anonymous set none local/${S3_BUCKET:-gdet-ephemeral}
+        # Nota: ILM do MinIO opera em granularidade de dias; o TTL exato de 30 min (1800s)
+        # é aplicado ativamente pelo sweeper do gateway-rust usando expiresAt.
+        mc ilm rule add --expire-days 1 local/${S3_BUCKET:-gdet-ephemeral} || true
+    restart: "no"
+
+  gateway-rust:
+    build:
+      context: ../apps/gateway-rust
+      dockerfile: Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      HTTP_BIND: 0.0.0.0:8080
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+      TIERS_CONFIG_PATH: /etc/gdet/tiers.json
+      STORAGE_BACKEND: s3
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      ASSET_TTL_SECONDS: ${ASSET_TTL_SECONDS:-1800}
+      QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379
+      SANITIZER_MAX_CONCURRENCY: ${SANITIZER_MAX_CONCURRENCY:-4}
+      PROXY_MAX_EDGE_DESKTOP: ${PROXY_MAX_EDGE_DESKTOP:-2048}
+      PROXY_MAX_EDGE_MOBILE: ${PROXY_MAX_EDGE_MOBILE:-1280}
+    volumes:
+      - ./config/tiers.local.json:/etc/gdet/tiers.json:ro
+    networks:
+      - gdet-internal
+      - gdet-edge
+    ports:
+      - "8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker-python:
+    build:
+      context: ../apps/worker-python
+      dockerfile: Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      WORKER_ENGINE: stub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      WFQ_PRIORITY_WEIGHT: ${WFQ_PRIORITY_WEIGHT:-4}
+      WFQ_STANDARD_WEIGHT: ${WFQ_STANDARD_WEIGHT:-1}
+      STUB_STEP_DELAY_MS: ${STUB_STEP_DELAY_MS:-400}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    # Rede estritamente interna (internal: true): egress de rede ZERO para o worker Python.
+    networks:
+      - gdet-internal
+
+networks:
+  gdet-internal:
+    internal: true
+  gdet-edge:
+    driver: bridge
+
+volumes:
+  minio-data:

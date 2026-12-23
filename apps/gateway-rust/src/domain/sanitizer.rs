@@ -1,0 +1,297 @@
+use std::io::Cursor;
+
+use image::{
+    imageops::FilterType, ImageEncoder, ImageFormat, ImageReader, Limits,
+};
+use sha2::{Digest, Sha256};
+
+use crate::error::AppError;
+
+const MIN_DIMENSION: u32 = 16;
+const MAX_DIMENSION: u32 = 16_384;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct SanitizedImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+    pub proxy_bytes: Vec<u8>,
+    pub proxy_width: u32,
+    pub proxy_height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowedFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl AllowedFormat {
+    fn to_image_format(self) -> ImageFormat {
+        match self {
+            Self::Png => ImageFormat::Png,
+            Self::Jpeg => ImageFormat::Jpeg,
+            Self::Webp => ImageFormat::WebP,
+        }
+    }
+}
+
+fn detect_magic_bytes(bytes: &[u8]) -> Option<AllowedFormat> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(AllowedFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some(AllowedFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(AllowedFormat::Webp);
+    }
+    None
+}
+
+pub fn sanitize_image(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_megapixels: u32,
+    proxy_max_edge: u32,
+) -> Result<SanitizedImage, AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::bad_request(
+            "EMPTY_UPLOAD",
+            "errors.upload.empty",
+            "arquivo vazio",
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(AppError::payload_too_large(
+            "errors.upload.tooLarge",
+            "arquivo excede o limite de bytes do tier",
+        ));
+    }
+
+    let format = detect_magic_bytes(bytes).ok_or_else(|| {
+        AppError::unsupported_media_type(
+            "errors.upload.unsupportedFormat",
+            "apenas PNG, JPEG e WebP válidos são aceitos",
+        )
+    })?;
+
+    // Etapa 1: Lê apenas o cabeçalho e valida teto de dimensões/pixels ANTES de alocar buffer.
+    let mut header_reader = ImageReader::new(Cursor::new(bytes));
+    header_reader.set_format(format.to_image_format());
+    let (width, height) = header_reader.into_dimensions().map_err(|_| {
+        AppError::unprocessable(
+            "INVALID_IMAGE_HEADER",
+            "errors.upload.invalidHeader",
+            "cabeçalho de imagem inválido ou corrompido",
+        )
+    })?;
+
+    validate_dimensions(width, height, max_megapixels)?;
+
+    // Etapa 2: Decode memory-safe com limites rígidos.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::new(Cursor::new(bytes));
+    reader.set_format(format.to_image_format());
+    reader.limits(limits);
+
+    let decoded = reader.decode().map_err(|_| {
+        AppError::unprocessable(
+            "IMAGE_DECODE_FAILED",
+            "errors.upload.decodeFailed",
+            "falha ao decodificar pixels da imagem",
+        )
+    })?;
+
+    let rgba = decoded.to_rgba8();
+    let (out_w, out_h) = (rgba.width(), rgba.height());
+    validate_dimensions(out_w, out_h, max_megapixels)?;
+
+    // Etapa 3: Re-encoding limpo para PNG (remove 100% EXIF, GPS, IPTC, XMP e trailing bytes).
+    let clean_bytes = encode_clean_png(rgba.as_raw(), out_w, out_h)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&clean_bytes);
+    let sha256 = hex::encode(hasher.finalize());
+
+    // Etapa 4: Gera proxy leve para o CanvasEngine mobile/desktop.
+    let max_edge = out_w.max(out_h);
+    let (proxy_bytes, proxy_width, proxy_height) = if max_edge > proxy_max_edge && proxy_max_edge >= MIN_DIMENSION {
+        let proxy_img = image::DynamicImage::ImageRgba8(rgba).resize(
+            proxy_max_edge,
+            proxy_max_edge,
+            FilterType::Triangle,
+        );
+        let p_rgba = proxy_img.to_rgba8();
+        let (pw, ph) = (p_rgba.width(), p_rgba.height());
+        let p_bytes = encode_clean_png(p_rgba.as_raw(), pw, ph)?;
+        (p_bytes, pw, ph)
+    } else {
+        (clean_bytes.clone(), out_w, out_h)
+    };
+
+    Ok(SanitizedImage {
+        bytes: clean_bytes,
+        mime_type: "image/png",
+        width: out_w,
+        height: out_h,
+        sha256,
+        proxy_bytes,
+        proxy_width,
+        proxy_height,
+    })
+}
+
+fn validate_dimensions(width: u32, height: u32, max_megapixels: u32) -> Result<(), AppError> {
+    if width < MIN_DIMENSION || height < MIN_DIMENSION {
+        return Err(AppError::unprocessable(
+            "IMAGE_TOO_SMALL",
+            "errors.upload.tooSmall",
+            "dimensões mínimas são 16x16 pixels",
+        ));
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(AppError::unprocessable(
+            "IMAGE_DIMENSIONS_EXCEEDED",
+            "errors.upload.dimensionsExceeded",
+            "dimensões excedem o teto absoluto permitido",
+        ));
+    }
+    let total_pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| {
+            AppError::unprocessable(
+                "IMAGE_PIXEL_OVERFLOW",
+                "errors.upload.dimensionsExceeded",
+                "overflow no cálculo de megapixels",
+            )
+        })?;
+    let max_pixels = max_megapixels
+        .checked_mul(1_000_000)
+        .ok_or_else(|| AppError::internal("overflow em max_megapixels"))?;
+    if total_pixels > max_pixels {
+        return Err(AppError::unprocessable(
+            "IMAGE_MEGAPIXELS_EXCEEDED",
+            "errors.upload.megapixelsExceeded",
+            "imagem excede o limite de megapixels do tier",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_clean_png(raw_rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(raw_rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|err| AppError::internal(format!("falha ao re-codificar PNG limpo: {err}")))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::RgbaImage;
+
+    fn make_png(width: u32, height: u32) -> Vec<u8> {
+        let img = RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, 128, 255])
+        });
+        let mut out = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        let _ = encoder.write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8);
+        out
+    }
+
+    fn make_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([120, 80, 40]));
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new(&mut out);
+        let _ = image::DynamicImage::ImageRgb8(img).write_to(&mut cursor, ImageFormat::Jpeg);
+        out
+    }
+
+    #[test]
+    fn rejects_invalid_magic_bytes_and_svg() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+        let err = sanitize_image(svg, 1_000_000, 12, 1280);
+        assert!(matches!(err, Err(AppError::UnsupportedMediaType { .. })));
+
+        let random = b"not an image at all!!";
+        let err2 = sanitize_image(random, 1_000_000, 12, 1280);
+        assert!(matches!(err2, Err(AppError::UnsupportedMediaType { .. })));
+    }
+
+    #[test]
+    fn rejects_oversized_payload_bytes() {
+        let png = make_png(32, 32);
+        let err = sanitize_image(&png, 10, 12, 1280);
+        assert!(matches!(err, Err(AppError::PayloadTooLarge { .. })));
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_header_before_decode() {
+        // Cabeçalho PNG mínimo declarando 10000x10000 (100 MP) sem body de imagem.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        bomb.extend_from_slice(&13_u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&10_000_u32.to_be_bytes());
+        bomb.extend_from_slice(&10_000_u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bomb.extend_from_slice(&0_u32.to_be_bytes());
+
+        let err = sanitize_image(&bomb, 1_000_000, 12, 1280);
+        assert!(matches!(err, Err(AppError::UnprocessableEntity { .. })));
+    }
+
+    #[test]
+    fn strips_exif_metadata_and_trailing_polyglot_bytes() {
+        let base_jpeg = make_jpeg(32, 32);
+        assert!(base_jpeg.len() > 4);
+
+        // Injeta segmento APP1 EXIF após SOI (FF D8) e bytes polyglot ao final.
+        let exif_payload = b"Exif\0\0GPS_SECRET_COORD_23_55S";
+        let mut dirty = Vec::new();
+        dirty.extend_from_slice(&base_jpeg[..2]);
+        dirty.extend_from_slice(&[0xFF, 0xE1]);
+        let seg_len = (exif_payload.len() + 2) as u16;
+        dirty.extend_from_slice(&seg_len.to_be_bytes());
+        dirty.extend_from_slice(exif_payload);
+        dirty.extend_from_slice(&base_jpeg[2..]);
+        dirty.extend_from_slice(b"<script>alert(1)</script>");
+
+        let sanitized = sanitize_image(&dirty, 1_000_000, 12, 1280);
+        assert!(sanitized.is_ok());
+        if let Ok(img) = sanitized {
+            assert_eq!(img.mime_type, "image/png");
+            assert_eq!(img.width, 32);
+            assert_eq!(img.height, 32);
+            let needle_exif = b"GPS_SECRET_COORD_23_55S";
+            let needle_xss = b"<script>alert(1)</script>";
+            assert!(!img.bytes.windows(needle_exif.len()).any(|w| w == needle_exif));
+            assert!(!img.bytes.windows(needle_xss.len()).any(|w| w == needle_xss));
+        }
+    }
+
+    #[test]
+    fn downscales_proxy_preserving_aspect_ratio() {
+        let png = make_png(640, 320);
+        let sanitized = sanitize_image(&png, 2_000_000, 12, 160);
+        assert!(sanitized.is_ok());
+        if let Ok(img) = sanitized {
+            assert_eq!(img.width, 640);
+            assert_eq!(img.height, 320);
+            assert_eq!(img.proxy_width, 160);
+            assert_eq!(img.proxy_height, 80);
+        }
+    }
+}
