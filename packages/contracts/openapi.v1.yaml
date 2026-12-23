@@ -92,6 +92,26 @@ paths:
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
+  /api/v1/assets/{assetId}/export:
+    get:
+      summary: Exporta PNG transparente em resolução original aplicando a máscara alpha no servidor
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+        - name: maskAssetId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: PNG RGBA composto em resolução original
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+            X-Content-Type-Options:
+              schema: { type: string, const: nosniff }
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
   /api/v1/jobs:
     post:
       summary: Cria job assíncrono com reserva atômica de cota no ledger

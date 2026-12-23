@@ -11,7 +11,10 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::adapters::{
-    queue::{spawn_worker_event_reconciler, InMemoryQueue, JobQueue, RedisStreamQueue},
+    queue::{
+        spawn_job_timeout_sweeper, spawn_worker_event_reconciler, InMemoryQueue, JobQueue,
+        RedisStreamQueue,
+    },
     storage::{InMemoryStorage, ObjectStorage, S3Storage},
 };
 use crate::config::AppConfig;
@@ -56,8 +59,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         spawn_worker_event_reconciler(
             redis_queue.client().clone(),
             Arc::clone(&jobs),
+            Arc::clone(&assets),
+            Arc::clone(&ledger),
+            Arc::clone(&q_dyn),
+        );
+        spawn_job_timeout_sweeper(
+            Arc::clone(&jobs),
             Arc::clone(&ledger),
             q_dyn,
+            config.job_timeout_seconds,
         );
         redis_queue
     };

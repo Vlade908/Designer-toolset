@@ -5,17 +5,38 @@ import logging
 import signal
 import sys
 import time
-from typing import Any
+from typing import Any, Protocol
 
 import boto3
 import redis
 
 from gdet_worker.config import WorkerConfig
 from gdet_worker.contracts import JobEvent, JobMessage
+from gdet_worker.engines.birefnet_engine import (
+    BiRefNetEngine,
+    InferenceOomError,
+    UnsupportedOperationError,
+)
 from gdet_worker.scheduler import WeightedFairScheduler
-from gdet_worker.stub_engine import JobCancelledError, StubInferenceEngine, StubSimulatedFailure
+from gdet_worker.stub_engine import (
+    JobCancelledError,
+    StubExecutionOutput,
+    StubInferenceEngine,
+    StubSimulatedFailure,
+)
 
 logger = logging.getLogger("gdet_worker")
+
+
+class InferenceEngine(Protocol):
+    def run(
+        self,
+        job: JobMessage,
+        sanitized_source_bytes: bytes,
+        *,
+        on_progress: Any,
+        is_cancelled: Any,
+    ) -> StubExecutionOutput: ...
 
 
 def _configure_logging() -> None:
@@ -54,6 +75,25 @@ def _pop_next_job(
     return None
 
 
+def _build_engine(config: WorkerConfig) -> InferenceEngine:
+    if config.worker_engine == "birefnet":
+        engine = BiRefNetEngine(
+            model_path=config.birefnet_model_path,
+            manifest_path=config.birefnet_manifest_path,
+            expected_sha256=config.birefnet_model_sha256,
+            device=config.birefnet_device,
+            cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+        )
+        logger.info("BiRefNetEngine carregada providers=%s", engine.active_providers)
+        return engine
+
+    logger.info("StubInferenceEngine carregada (CPU-only)")
+    return StubInferenceEngine(
+        step_delay_ms=config.stub_step_delay_ms,
+        default_padding_px=config.inpaint_padding_px,
+    )
+
+
 def main() -> None:
     _configure_logging()
     config = WorkerConfig.from_env()
@@ -66,6 +106,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    engine = _build_engine(config)
     r = redis.Redis.from_url(config.redis_url, decode_responses=True)
     s3 = boto3.client(
         "s3",
@@ -78,16 +119,12 @@ def main() -> None:
         priority_weight=config.wfq_priority_weight,
         standard_weight=config.wfq_standard_weight,
     )
-    engine = StubInferenceEngine(
-        step_delay_ms=config.stub_step_delay_ms,
-        default_padding_px=config.inpaint_padding_px,
-    )
     cursors: dict[str, str] = {
         config.priority_stream: "0-0",
         config.standard_stream: "0-0",
     }
 
-    logger.info("gdet-worker iniciado em modo stub (CPU-only, egress zero)")
+    logger.info("gdet-worker iniciado engine=%s (egress zero)", config.worker_engine)
 
     while running:
         try:
@@ -165,6 +202,34 @@ def main() -> None:
                         stage="failed",
                         percent=0,
                         errorCode=str(exc),
+                    ),
+                )
+                r.xdel(stream_key, entry_id)
+                continue
+            except InferenceOomError:
+                _publish_status(
+                    r,
+                    config.status_stream,
+                    JobEvent(
+                        jobId=job.job_id,
+                        event="job.failed",
+                        stage="failed",
+                        percent=0,
+                        errorCode="INFERENCE_OOM",
+                    ),
+                )
+                r.xdel(stream_key, entry_id)
+                continue
+            except UnsupportedOperationError:
+                _publish_status(
+                    r,
+                    config.status_stream,
+                    JobEvent(
+                        jobId=job.job_id,
+                        event="job.failed",
+                        stage="failed",
+                        percent=0,
+                        errorCode="OPERATION_NOT_IMPLEMENTED",
                     ),
                 )
                 r.xdel(stream_key, entry_id)

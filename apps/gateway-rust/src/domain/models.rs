@@ -153,6 +153,8 @@ pub struct JobRecord {
     pub ledger_state: LedgerState,
     pub error_code: Option<String>,
     pub result: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -169,6 +171,8 @@ pub struct JobStatusResponse {
     pub ledger_state: LedgerState,
     pub error_code: Option<String>,
     pub result: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -185,6 +189,8 @@ impl From<&JobRecord> for JobStatusResponse {
             ledger_state: job.ledger_state,
             error_code: job.error_code.clone(),
             result: job.result.clone(),
+            created_at: job.created_at,
+            updated_at: job.updated_at,
             expires_at: job.expires_at,
         }
     }

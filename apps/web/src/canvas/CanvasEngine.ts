@@ -6,6 +6,13 @@ export interface ViewportTransform {
   offsetY: number;
 }
 
+export type CompareViewMode = "after" | "before" | "split";
+export type BackdropStyle = "checkerboard" | "dark" | "light";
+
+export function clampSplitPosition(value: number): number {
+  return clampUnit(value);
+}
+
 export function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));
@@ -87,6 +94,12 @@ export class CanvasEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
   private proxyBitmap: ImageBitmap | null = null;
+  private maskBitmap: ImageBitmap | null = null;
+  private compositeCanvas: HTMLCanvasElement | null = null;
+  private checkerboardPattern: CanvasPattern | null = null;
+  private viewMode: CompareViewMode = "after";
+  private backdropStyle: BackdropStyle = "checkerboard";
+  private splitPosition = 0.5;
   private transform: ViewportTransform = { scale: 1, offsetX: 0, offsetY: 0 };
   private viewportWidth = 0;
   private viewportHeight = 0;
@@ -114,14 +127,50 @@ export class CanvasEngine {
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
     this.replaceBitmap(bitmap);
+    this.rebuildComposite();
     this.userInteracted = false;
     this.resize();
     this.fitToScreen();
   }
 
+  public async setMaskFromUrl(url: string | null): Promise<void> {
+    if (!url) {
+      this.replaceMaskBitmap(null);
+      this.rebuildComposite();
+      this.scheduleRender();
+      return;
+    }
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`mask fetch failed: ${response.status}`);
+    }
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob);
+    this.replaceMaskBitmap(bitmap);
+    this.rebuildComposite();
+    this.scheduleRender();
+  }
+
+  public setViewMode(mode: CompareViewMode): void {
+    this.viewMode = mode;
+    this.scheduleRender();
+  }
+
+  public setBackdropStyle(style: BackdropStyle): void {
+    this.backdropStyle = style;
+    this.scheduleRender();
+  }
+
+  public setSplitPosition(position: number): void {
+    this.splitPosition = clampSplitPosition(position);
+    this.scheduleRender();
+  }
+
   public clear(): void {
     this.userInteracted = false;
     this.replaceBitmap(null);
+    this.replaceMaskBitmap(null);
+    this.compositeCanvas = null;
     this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
     this.notifyZoom();
     this.scheduleRender();
@@ -180,6 +229,8 @@ export class CanvasEngine {
     this.canvas.removeEventListener("pointercancel", this.handlePointerUp);
     this.canvas.removeEventListener("wheel", this.handleWheel);
     this.replaceBitmap(null);
+    this.replaceMaskBitmap(null);
+    this.compositeCanvas = null;
   }
 
   private replaceBitmap(next: ImageBitmap | null): void {
@@ -187,6 +238,50 @@ export class CanvasEngine {
       this.proxyBitmap.close();
     }
     this.proxyBitmap = next;
+  }
+
+  private replaceMaskBitmap(next: ImageBitmap | null): void {
+    if (this.maskBitmap) {
+      this.maskBitmap.close();
+    }
+    this.maskBitmap = next;
+  }
+
+  private rebuildComposite(): void {
+    if (!this.proxyBitmap || !this.maskBitmap) {
+      this.compositeCanvas = null;
+      return;
+    }
+    const offscreen = document.createElement("canvas");
+    offscreen.width = this.proxyBitmap.width;
+    offscreen.height = this.proxyBitmap.height;
+    const octx = offscreen.getContext("2d");
+    if (!octx) {
+      this.compositeCanvas = null;
+      return;
+    }
+    octx.clearRect(0, 0, offscreen.width, offscreen.height);
+    octx.drawImage(this.proxyBitmap, 0, 0);
+    octx.globalCompositeOperation = "destination-in";
+    octx.drawImage(this.maskBitmap, 0, 0, offscreen.width, offscreen.height);
+    octx.globalCompositeOperation = "source-over";
+    this.compositeCanvas = offscreen;
+  }
+
+  private getCheckerboardPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+    if (this.checkerboardPattern) return this.checkerboardPattern;
+    const tile = document.createElement("canvas");
+    tile.width = 16;
+    tile.height = 16;
+    const tctx = tile.getContext("2d");
+    if (!tctx) return null;
+    tctx.fillStyle = "#2a2a30";
+    tctx.fillRect(0, 0, 16, 16);
+    tctx.fillStyle = "#1c1c21";
+    tctx.fillRect(0, 0, 8, 8);
+    tctx.fillRect(8, 8, 8, 8);
+    this.checkerboardPattern = ctx.createPattern(tile, "repeat");
+    return this.checkerboardPattern;
   }
 
   private bindEvents(): void {
@@ -296,10 +391,58 @@ export class CanvasEngine {
     ctx.clearRect(0, 0, this.viewportWidth, this.viewportHeight);
 
     if (!this.proxyBitmap) return;
+    const imgW = this.proxyBitmap.width;
+    const imgH = this.proxyBitmap.height;
+    const hasComposite = Boolean(this.compositeCanvas);
+
     ctx.save();
     ctx.translate(this.transform.offsetX, this.transform.offsetY);
     ctx.scale(this.transform.scale, this.transform.scale);
-    ctx.drawImage(this.proxyBitmap, 0, 0);
+
+    // Fundo discreto sob áreas transparentes quando existe máscara aplicada.
+    if (hasComposite && this.viewMode !== "before") {
+      if (this.backdropStyle === "checkerboard") {
+        const pattern = this.getCheckerboardPattern(ctx);
+        ctx.fillStyle = pattern ?? "#1c1c21";
+      } else if (this.backdropStyle === "light") {
+        ctx.fillStyle = "#f4f4f5";
+      } else {
+        ctx.fillStyle = "#09090b";
+      }
+      ctx.fillRect(0, 0, imgW, imgH);
+    }
+
+    if (!hasComposite || this.viewMode === "before") {
+      ctx.drawImage(this.proxyBitmap, 0, 0);
+    } else if (this.viewMode === "after" && this.compositeCanvas) {
+      ctx.drawImage(this.compositeCanvas, 0, 0);
+    } else if (this.viewMode === "split" && this.compositeCanvas) {
+      const splitX = imgW * this.splitPosition;
+      // Lado esquerdo: Antes (imagem original imutável)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, imgH);
+      ctx.clip();
+      ctx.drawImage(this.proxyBitmap, 0, 0);
+      ctx.restore();
+
+      // Lado direito: Depois (composição com máscara alpha)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(splitX, 0, imgW - splitX, imgH);
+      ctx.clip();
+      ctx.drawImage(this.compositeCanvas, 0, 0);
+      ctx.restore();
+
+      // Linha divisória nítida de alto contraste
+      ctx.strokeStyle = "#f4f4f5";
+      ctx.lineWidth = Math.max(1.5 / this.transform.scale, 1);
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, imgH);
+      ctx.stroke();
+    }
+
     ctx.restore();
   }
 }

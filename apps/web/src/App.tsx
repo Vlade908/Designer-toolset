@@ -7,16 +7,20 @@ import {
   deleteAsset,
   type EntitlementsResponse,
   fetchEntitlements,
+  getAssetUrl,
   getJob,
+  getTransparentExportUrl,
   type JobEventMessage,
   type JobResult,
   type JobStatus,
   type LedgerState,
   loadActiveAsset,
   loadActiveJobId,
+  loadActiveResult,
   type Operation,
   saveActiveAsset,
   saveActiveJobId,
+  saveActiveResult,
   subscribeJobEvents,
   uploadAsset,
 } from "./api/client";
@@ -56,6 +60,7 @@ export function App() {
   const [simulateFailure, setSimulateFailure] = useState(false);
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
+  const [maskResult, setMaskResult] = useState<JobResult | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -97,6 +102,10 @@ export function App() {
             reconnecting: false,
             resumed: prev?.resumed ?? false,
           }));
+          if (ev.event === "job.completed" && ev.result?.layerType === "mask") {
+            setMaskResult(ev.result);
+            saveActiveResult(ev.result);
+          }
           if (isTerminal(nextStatus)) {
             saveActiveJobId(null);
             void refreshEntitlements();
@@ -116,6 +125,10 @@ export function App() {
     if (persistedAsset) {
       setAsset(persistedAsset);
     }
+    const persistedResult = loadActiveResult();
+    if (persistedResult && persistedResult.layerType === "mask") {
+      setMaskResult(persistedResult);
+    }
     const persistedJobId = loadActiveJobId();
     if (persistedJobId) {
       void getJob(persistedJobId)
@@ -131,6 +144,10 @@ export function App() {
             reconnecting: false,
             resumed: true,
           });
+          if (data.result?.layerType === "mask") {
+            setMaskResult(data.result);
+            saveActiveResult(data.result);
+          }
           if (!isTerminal(data.status)) {
             attachSse(data.jobId);
           } else {
@@ -154,6 +171,8 @@ export function App() {
     try {
       const uploaded = await uploadAsset(file);
       saveActiveAsset(uploaded);
+      saveActiveResult(null);
+      setMaskResult(null);
       setAsset(uploaded);
     } catch (err) {
       setErrorText(
@@ -172,8 +191,10 @@ export function App() {
       await deleteAsset(asset.assetId);
       unsubscribeRef.current?.();
       saveActiveAsset(null);
+      saveActiveResult(null);
       saveActiveJobId(null);
       setAsset(null);
+      setMaskResult(null);
       setJob(null);
       setNotice(messages.upload.discarded);
     } catch (err) {
@@ -187,6 +208,8 @@ export function App() {
 
   const handleProxyError = useCallback(() => {
     saveActiveAsset(null);
+    saveActiveResult(null);
+    setMaskResult(null);
     setAsset(null);
   }, []);
 
@@ -548,11 +571,40 @@ export function App() {
                   />
                 </div>
                 {job.result && (
-                  <div className="mt-1 rounded border p-2 font-mono text-[11px]" style={{ borderColor: "var(--border-subtle)" }}>
+                  <div className="mt-1 flex flex-col gap-2 rounded border p-2 font-mono text-[11px]" style={{ borderColor: "var(--border-subtle)" }}>
                     <p>{messages.job.resultSummary}: {job.result.layerType}</p>
+                    <p style={{ color: "var(--text-secondary)" }}>
+                      {messages.job.modelLabel}: {job.result.provenance.model}
+                    </p>
                     <p style={{ color: "var(--text-secondary)" }}>
                       {job.result.boundingBox.width}×{job.result.boundingBox.height} @ ({job.result.offset.x}, {job.result.offset.y})
                     </p>
+                    {asset && job.result.layerType === "mask" && (
+                      <div className="mt-1 flex flex-col gap-1.5 font-sans">
+                        <a
+                          href={getTransparentExportUrl(asset.assetId, job.result.assetId)}
+                          download="gdet-cutout.png"
+                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                          style={{
+                            backgroundColor: "var(--accent-bg)",
+                            color: "var(--accent-fg)",
+                          }}
+                        >
+                          {messages.job.downloadCutout}
+                        </a>
+                        <a
+                          href={getAssetUrl(job.result.assetId)}
+                          download="gdet-alpha-mask.png"
+                          className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {messages.job.downloadMask}
+                        </a>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -571,7 +623,11 @@ export function App() {
           )}
         </aside>
 
-        <CanvasStage proxyUrl={asset?.proxyUrl ?? null} onProxyError={handleProxyError} />
+        <CanvasStage
+          proxyUrl={asset?.proxyUrl ?? null}
+          maskUrl={maskResult ? getAssetUrl(maskResult.assetId) : null}
+          onProxyError={handleProxyError}
+        />
       </main>
     </div>
   );

@@ -129,6 +129,43 @@ export interface JobEventMessage {
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
 const ACTIVE_JOB_STORAGE_KEY = "gdet:activeJobId";
 const ACTIVE_ASSET_STORAGE_KEY = "gdet:activeAsset";
+const ACTIVE_RESULT_STORAGE_KEY = "gdet:activeResult";
+
+export function getAssetUrl(assetId: string): string {
+  return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}`;
+}
+
+export function getTransparentExportUrl(sourceAssetId: string, maskAssetId: string): string {
+  const params = new URLSearchParams({ maskAssetId });
+  return `${API_BASE}/api/v1/assets/${encodeURIComponent(sourceAssetId)}/export?${params.toString()}`;
+}
+
+export function saveActiveResult(result: JobResult | null): void {
+  try {
+    if (result) {
+      window.sessionStorage.setItem(ACTIVE_RESULT_STORAGE_KEY, JSON.stringify(result));
+    } else {
+      window.sessionStorage.removeItem(ACTIVE_RESULT_STORAGE_KEY);
+    }
+  } catch {
+    // sessionStorage pode estar indisponível em navegação privada restrita.
+  }
+}
+
+export function loadActiveResult(): JobResult | null {
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_RESULT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<JobResult>;
+    if (!parsed || typeof parsed.assetId !== "string" || typeof parsed.layerType !== "string") {
+      window.sessionStorage.removeItem(ACTIVE_RESULT_STORAGE_KEY);
+      return null;
+    }
+    return parsed as JobResult;
+  } catch {
+    return null;
+  }
+}
 
 export function saveActiveJobId(jobId: string | null): void {
   try {

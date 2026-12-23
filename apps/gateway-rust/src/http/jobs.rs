@@ -141,6 +141,8 @@ pub async fn create_job(
         ledger_state: LedgerState::Reserved,
         error_code: None,
         result: None,
+        created_at: now,
+        updated_at: now,
         expires_at,
     };
 
@@ -275,6 +277,7 @@ pub async fn cancel_job(
                     job.status = JobStatus::Cancelled;
                     job.stage = "cancelled".to_owned();
                     job.ledger_state = new_state;
+                    job.updated_at = now;
                 }
             }
         }

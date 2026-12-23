@@ -1,15 +1,16 @@
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use chrono::{Duration, Utc};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::domain::models::{AssetRecord, AssetUploadResponse};
-use crate::domain::sanitizer::sanitize_image;
+use crate::domain::sanitizer::{apply_alpha_mask_png, sanitize_image};
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
 
@@ -228,4 +229,75 @@ pub async fn delete_asset(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportQuery {
+    pub mask_asset_id: String,
+}
+
+/// Exporta PNG transparente em resolução original aplicando a máscara alpha não destrutiva
+/// no servidor (seguro para celulares com baixa RAM).
+pub async fn export_transparent_png(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(asset_id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, AppError> {
+    let identity = resolve_identity(&headers, &state.config);
+    let now = Utc::now();
+
+    let (source_rec, mask_rec) = {
+        let guard = state.assets.read().await;
+        let src = guard.get(&asset_id).cloned();
+        let msk = guard.get(&query.mask_asset_id).cloned();
+        (src, msk)
+    };
+
+    let source = source_rec
+        .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
+        .ok_or_else(|| {
+            AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "imagem fonte não encontrada")
+        })?;
+    let mask = mask_rec
+        .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
+        .ok_or_else(|| {
+            AppError::not_found("MASK_ASSET_NOT_FOUND", "errors.asset.notFound", "máscara não encontrada")
+        })?;
+
+    let source_bytes = state.storage.get_object(&source.object_key).await?;
+    let mask_bytes = state.storage.get_object(&mask.object_key).await?;
+
+    let _permit = state
+        .sanitizer_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::unavailable("processador de imagem sobrecarregado"))?;
+
+    let composed = tokio::task::spawn_blocking(move || apply_alpha_mask_png(&source_bytes, &mask_bytes))
+        .await
+        .map_err(|err| AppError::internal(format!("falha ao compor PNG transparente: {err}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"gdet-cutout.png\""),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from(composed),
+    )
+        .into_response())
 }

@@ -196,6 +196,45 @@ fn encode_clean_png(raw_rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>,
     Ok(out)
 }
 
+/// Aplica o canal alpha de uma máscara PNG não destrutiva sobre a imagem fonte PNG em Rust puro.
+pub fn apply_alpha_mask_png(source_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut src_reader = ImageReader::new(Cursor::new(source_png));
+    src_reader.set_format(ImageFormat::Png);
+    src_reader.limits(limits.clone());
+    let mut src_rgba = src_reader
+        .decode()
+        .map_err(|_| AppError::unprocessable("INVALID_SOURCE_PNG", "errors.upload.decodeFailed", "falha ao ler imagem fonte"))?
+        .to_rgba8();
+
+    let mut mask_reader = ImageReader::new(Cursor::new(mask_png));
+    mask_reader.set_format(ImageFormat::Png);
+    mask_reader.limits(limits);
+    let mask_rgba = mask_reader
+        .decode()
+        .map_err(|_| AppError::unprocessable("INVALID_MASK_PNG", "errors.upload.decodeFailed", "falha ao ler máscara alpha"))?
+        .to_rgba8();
+
+    let (sw, sh) = (src_rgba.width(), src_rgba.height());
+    let mask_aligned = if mask_rgba.width() == sw && mask_rgba.height() == sh {
+        mask_rgba
+    } else {
+        image::DynamicImage::ImageRgba8(mask_rgba)
+            .resize_exact(sw, sh, FilterType::Triangle)
+            .to_rgba8()
+    };
+
+    for (src_px, mask_px) in src_rgba.pixels_mut().zip(mask_aligned.pixels()) {
+        src_px[3] = mask_px[3];
+    }
+
+    encode_clean_png(src_rgba.as_raw(), sw, sh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +331,32 @@ mod tests {
             assert_eq!(img.height, 320);
             assert_eq!(img.proxy_width, 160);
             assert_eq!(img.proxy_height, 80);
+        }
+    }
+
+    #[test]
+    fn applies_alpha_mask_preserving_rgb_and_dimensions() {
+        let src = make_png(32, 24);
+        let mask_img = RgbaImage::from_fn(32, 24, |x, _y| {
+            let alpha = if x < 16 { 0 } else { 255 };
+            image::Rgba([255, 255, 255, alpha])
+        });
+        let mut mask_png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut mask_png);
+        let _ = encoder.write_image(mask_img.as_raw(), 32, 24, image::ExtendedColorType::Rgba8);
+
+        let exported = apply_alpha_mask_png(&src, &mask_png);
+        assert!(exported.is_ok());
+        if let Ok(bytes) = exported {
+            let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png);
+            assert!(decoded.is_ok());
+            if let Ok(img) = decoded {
+                let rgba = img.to_rgba8();
+                assert_eq!((rgba.width(), rgba.height()), (32, 24));
+                assert_eq!(rgba.get_pixel(4, 12)[3], 0);
+                assert_eq!(rgba.get_pixel(24, 12)[3], 255);
+                assert_eq!(rgba.get_pixel(24, 12)[0], 24);
+            }
         }
     }
 }

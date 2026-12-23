@@ -1,19 +1,28 @@
 import { useEffect, useRef, useState } from "react";
-import { CanvasEngine } from "../canvas/CanvasEngine";
+import {
+  type BackdropStyle,
+  CanvasEngine,
+  type CompareViewMode,
+} from "../canvas/CanvasEngine";
 import { messages } from "../i18n";
 
 interface CanvasStageProps {
   proxyUrl: string | null;
+  maskUrl: string | null;
   onProxyError?: () => void;
 }
 
-export function CanvasStage({ proxyUrl, onProxyError }: CanvasStageProps) {
+export function CanvasStage({ proxyUrl, maskUrl, onProxyError }: CanvasStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CanvasEngine | null>(null);
   const onProxyErrorRef = useRef(onProxyError);
   onProxyErrorRef.current = onProxyError;
+
   const [zoomPercent, setZoomPercent] = useState(100);
+  const [viewMode, setViewMode] = useState<CompareViewMode>("after");
+  const [backdrop, setBackdrop] = useState<BackdropStyle>("checkerboard");
+  const [splitPercent, setSplitPercent] = useState(50);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -61,6 +70,33 @@ export function CanvasStage({ proxyUrl, onProxyError }: CanvasStageProps) {
     };
   }, [proxyUrl]);
 
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    let cancelled = false;
+    void engine.setMaskFromUrl(maskUrl).catch(() => {
+      if (cancelled) return;
+      void engine.setMaskFromUrl(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [maskUrl]);
+
+  useEffect(() => {
+    engineRef.current?.setViewMode(viewMode);
+  }, [viewMode]);
+
+  useEffect(() => {
+    engineRef.current?.setBackdropStyle(backdrop);
+  }, [backdrop]);
+
+  useEffect(() => {
+    engineRef.current?.setSplitPosition(splitPercent / 100);
+  }, [splitPercent]);
+
+  const hasMask = Boolean(maskUrl);
+
   return (
     <section
       className="relative flex flex-1 min-h-[360px] lg:min-h-[540px] flex-col rounded-md border"
@@ -70,15 +106,74 @@ export function CanvasStage({ proxyUrl, onProxyError }: CanvasStageProps) {
       }}
     >
       <div
-        className="flex items-center justify-between border-b px-3 py-2 text-xs"
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
         style={{
           borderColor: "var(--border-subtle)",
           color: "var(--text-secondary)",
         }}
       >
-        <span className="font-mono">
-          {messages.canvas.zoomLabel}: {zoomPercent}%
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono">
+            {messages.canvas.zoomLabel}: {zoomPercent}%
+          </span>
+
+          {hasMask && (
+            <>
+              <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
+                {(["after", "before", "split"] as const).map((mode) => {
+                  const label =
+                    mode === "after"
+                      ? messages.canvas.viewAfter
+                      : mode === "before"
+                        ? messages.canvas.viewBefore
+                        : messages.canvas.viewSplit;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setViewMode(mode)}
+                      className="px-2 py-1 text-[11px] font-medium"
+                      style={{
+                        backgroundColor:
+                          viewMode === mode ? "var(--accent-bg)" : "var(--bg-surface)",
+                        color: viewMode === mode ? "var(--accent-fg)" : "var(--text-primary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
+                {(["checkerboard", "dark", "light"] as const).map((style) => {
+                  const label =
+                    style === "checkerboard"
+                      ? messages.canvas.backdropChecker
+                      : style === "dark"
+                        ? messages.canvas.backdropDark
+                        : messages.canvas.backdropLight;
+                  return (
+                    <button
+                      key={style}
+                      type="button"
+                      onClick={() => setBackdrop(style)}
+                      className="px-2 py-1 text-[11px] font-medium"
+                      style={{
+                        backgroundColor:
+                          backdrop === style ? "var(--bg-elevated)" : "var(--bg-surface)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={() => engineRef.current?.fitToScreen()}
@@ -92,6 +187,25 @@ export function CanvasStage({ proxyUrl, onProxyError }: CanvasStageProps) {
           {messages.canvas.fitButton}
         </button>
       </div>
+
+      {hasMask && viewMode === "split" && (
+        <div
+          className="flex items-center gap-3 border-b px-3 py-1.5 text-[11px]"
+          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+        >
+          <span>{messages.canvas.splitLabel}</span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={splitPercent}
+            aria-label={messages.canvas.splitLabel}
+            onChange={(e) => setSplitPercent(Number(e.target.value))}
+            className="flex-1"
+          />
+          <span className="font-mono w-9 text-right">{splitPercent}%</span>
+        </div>
+      )}
 
       <div ref={containerRef} className="relative flex-1 min-h-[300px] overflow-hidden">
         <canvas

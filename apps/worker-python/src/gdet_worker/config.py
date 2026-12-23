@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Literal
+
+WorkerEngine = Literal["stub", "birefnet"]
+DeviceMode = Literal["auto", "cuda", "cpu"]
 
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    worker_engine: str
+    worker_engine: WorkerEngine
     redis_url: str
     s3_endpoint: str
     s3_bucket: str
@@ -16,6 +20,11 @@ class WorkerConfig:
     wfq_priority_weight: int
     wfq_standard_weight: int
     stub_step_delay_ms: int
+    birefnet_model_path: str
+    birefnet_manifest_path: str
+    birefnet_model_sha256: str | None
+    birefnet_device: DeviceMode
+    ort_cuda_mem_limit_mb: int
     priority_stream: str = "jobs:priority"
     standard_stream: str = "jobs:standard"
     status_stream: str = "job:status_events"
@@ -23,14 +32,25 @@ class WorkerConfig:
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
-        engine = os.getenv("WORKER_ENGINE", "stub").strip().lower()
-        if engine != "stub":
-            msg = f"Fase 0 aceita apenas WORKER_ENGINE=stub (recebido: {engine!r})."
+        raw_engine = os.getenv("WORKER_ENGINE", "stub").strip().lower()
+        if raw_engine not in {"stub", "birefnet"}:
+            msg = f"WORKER_ENGINE invalido: {raw_engine!r}. Permitidos: stub, birefnet."
             raise ValueError(msg)
+        engine: WorkerEngine = "birefnet" if raw_engine == "birefnet" else "stub"
+
+        raw_device = os.getenv("BIREFNET_DEVICE", "auto").strip().lower()
+        if raw_device not in {"auto", "cuda", "cpu"}:
+            msg = f"BIREFNET_DEVICE invalido: {raw_device!r}. Permitidos: auto, cuda, cpu."
+            raise ValueError(msg)
+        device: DeviceMode = (
+            "cuda" if raw_device == "cuda" else ("cpu" if raw_device == "cpu" else "auto")
+        )
 
         priority_weight = max(1, int(os.getenv("WFQ_PRIORITY_WEIGHT", "4")))
         standard_weight = max(1, int(os.getenv("WFQ_STANDARD_WEIGHT", "1")))
         delay_ms = max(0, int(os.getenv("STUB_STEP_DELAY_MS", "400")))
+        mem_limit_mb = max(512, int(os.getenv("ORT_CUDA_MEM_LIMIT_MB", "5632")))
+        env_sha = os.getenv("BIREFNET_MODEL_SHA256", "").strip() or None
 
         return cls(
             worker_engine=engine,
@@ -43,4 +63,13 @@ class WorkerConfig:
             wfq_priority_weight=priority_weight,
             wfq_standard_weight=standard_weight,
             stub_step_delay_ms=delay_ms,
+            birefnet_model_path=os.getenv(
+                "BIREFNET_MODEL_PATH", "models/weights/birefnet/model_fp16.onnx"
+            ),
+            birefnet_manifest_path=os.getenv(
+                "BIREFNET_MANIFEST_PATH", "models/weights/manifest.sha256.json"
+            ),
+            birefnet_model_sha256=env_sha,
+            birefnet_device=device,
+            ort_cuda_mem_limit_mb=mem_limit_mb,
         )

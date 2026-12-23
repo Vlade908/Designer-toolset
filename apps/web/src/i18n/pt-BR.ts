@@ -2,7 +2,7 @@ export const ptBR = {
   app: {
     brand: "Graphic Designer Essential Tools",
     shortBrand: "GDET",
-    phaseBadge: "Fase 0 · Stub CPU",
+    phaseBadge: "Fase 1 · BiRefNet MIT",
     themeToLight: "Tema claro",
     themeToDark: "Tema escuro",
   },
@@ -25,8 +25,8 @@ export const ptBR = {
     discarded: "Imagem descartada do storage efêmero.",
   },
   operations: {
-    sectionTitle: "Operação (Worker Stub)",
-    removeBg: "Remoção de Fundo",
+    sectionTitle: "Operação",
+    removeBg: "Remoção de Fundo (BiRefNet)",
     upscale: "Upscale de Imagens",
     inpaint: "Remoção de Objetos / Limpeza (Inpainting)",
     scaleLabel: "Fator de escala",
@@ -46,6 +46,9 @@ export const ptBR = {
     reconnecting: "Reconectando stream SSE...",
     resumedFromStorage: "Job recuperado da sessão local.",
     resultSummary: "Camada recebida",
+    downloadCutout: "Baixar PNG transparente",
+    downloadMask: "Baixar máscara alpha",
+    modelLabel: "Modelo",
     states: {
       queued: "Na fila",
       started: "Iniciado",
@@ -65,6 +68,13 @@ export const ptBR = {
     emptySubtitle: "O canvas opera sobre proxy leve fora do ciclo de re-render do React.",
     zoomLabel: "Zoom",
     fitButton: "Ajustar",
+    viewAfter: "Depois",
+    viewBefore: "Antes",
+    viewSplit: "Comparar",
+    backdropChecker: "Xadrez",
+    backdropDark: "Escuro",
+    backdropLight: "Claro",
+    splitLabel: "Divisor",
     ariaLabel: "Área de visualização da imagem em proxy",
   },
   errors: {

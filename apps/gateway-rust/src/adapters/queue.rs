@@ -7,7 +7,9 @@ use redis::{AsyncCommands, Client};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::domain::ledger::QuotaLedger;
-use crate::domain::models::{JobEvent, JobRecord, JobStatus, LedgerState, QueueMessage};
+use crate::domain::models::{
+    AssetRecord, JobEvent, JobRecord, JobStatus, LedgerState, QueueMessage,
+};
 use crate::error::AppError;
 
 pub const JOB_STATUS_EVENTS_STREAM: &str = "job:status_events";
@@ -270,10 +272,12 @@ impl JobQueue for InMemoryQueue {
 }
 
 /// Consome eventos publicados pelo worker Python no stream `job:status_events`,
-/// reconcilia atomicamente o ledger (`committed` / `refunded`) e retransmite via SSE.
+/// reconcilia atomicamente o ledger (`committed` / `refunded`), registra assets
+/// gerados em `assets` (anti-IDOR) e retransmite via SSE.
 pub fn spawn_worker_event_reconciler(
     redis_client: Client,
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+    assets: Arc<RwLock<HashMap<String, AssetRecord>>>,
     ledger: Arc<QuotaLedger>,
     queue: Arc<dyn JobQueue>,
 ) {
@@ -311,7 +315,8 @@ pub fn spawn_worker_event_reconciler(
                             last_id = entry_id;
                             if let Some(raw) = fields.get("payload") {
                                 if let Ok(mut event) = serde_json::from_str::<JobEvent>(raw) {
-                                    apply_worker_event(&jobs, &ledger, &queue, &mut event).await;
+                                    apply_worker_event(&jobs, &assets, &ledger, &queue, &mut event)
+                                        .await;
                                 }
                             }
                         }
@@ -326,17 +331,95 @@ pub fn spawn_worker_event_reconciler(
     });
 }
 
+/// Sweeper periódico que detecta jobs não-terminais além de `timeout_seconds`
+/// e dispara estorno automático (`refunded`) no ledger.
+pub fn spawn_job_timeout_sweeper(
+    jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+    ledger: Arc<QuotaLedger>,
+    queue: Arc<dyn JobQueue>,
+    timeout_seconds: u64,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            let _ = sweep_timed_out_jobs(&jobs, &ledger, &queue, timeout_seconds).await;
+        }
+    });
+}
+
+pub async fn sweep_timed_out_jobs(
+    jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
+    ledger: &Arc<QuotaLedger>,
+    queue: &Arc<dyn JobQueue>,
+    timeout_seconds: u64,
+) -> usize {
+    let now = Utc::now();
+    let deadline = chrono::Duration::seconds(timeout_seconds as i64);
+    let timed_out: Vec<(String, String)> = {
+        let guard = jobs.read().await;
+        guard
+            .values()
+            .filter(|job| !job.status.is_terminal() && now - job.updated_at > deadline)
+            .map(|job| (job.job_id.clone(), job.ledger_entry_id.clone()))
+            .collect()
+    };
+
+    let mut refunded_count = 0_usize;
+    for (job_id, entry_id) in timed_out {
+        let state = ledger
+            .refund(&entry_id, "worker_timeout")
+            .await
+            .unwrap_or(LedgerState::Refunded);
+        {
+            let mut guard = jobs.write().await;
+            if let Some(job) = guard.get_mut(&job_id) {
+                if !job.status.is_terminal() {
+                    job.status = JobStatus::Failed;
+                    job.stage = "timeout".to_owned();
+                    job.ledger_state = state;
+                    job.error_code = Some("WORKER_TIMEOUT".to_owned());
+                    job.updated_at = now;
+                    refunded_count += 1;
+                }
+            }
+        }
+        let _ = queue.mark_cancelled(&job_id, 300).await;
+        let _ = queue
+            .publish_event(&JobEvent {
+                job_id,
+                event: "job.failed".to_owned(),
+                stage: "timeout".to_owned(),
+                percent: 0,
+                ledger_state: Some(state),
+                error_code: Some("WORKER_TIMEOUT".to_owned()),
+                result: None,
+                timestamp: now,
+            })
+            .await;
+    }
+    refunded_count
+}
+
 async fn apply_worker_event(
     jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
+    assets: &Arc<RwLock<HashMap<String, AssetRecord>>>,
     ledger: &Arc<QuotaLedger>,
     queue: &Arc<dyn JobQueue>,
     event: &mut JobEvent,
 ) {
-    let maybe_entry = {
+    let maybe_job = {
         let guard = jobs.read().await;
-        guard.get(&event.job_id).map(|j| (j.ledger_entry_id.clone(), j.status))
+        guard.get(&event.job_id).map(|j| {
+            (
+                j.ledger_entry_id.clone(),
+                j.status,
+                j.owner_subject.clone(),
+                j.expires_at,
+            )
+        })
     };
-    let Some((entry_id, current_status)) = maybe_entry else {
+    let Some((entry_id, current_status, owner_subject, expires_at)) = maybe_job else {
         return;
     };
     if current_status.is_terminal() {
@@ -347,6 +430,48 @@ async fn apply_worker_event(
         "job.started" => (JobStatus::Started, LedgerState::Reserved),
         "job.progress" => (JobStatus::Progress, LedgerState::Reserved),
         "job.completed" => {
+            if let Some(res) = &event.result {
+                if let (Some(asset_id), Some(object_key)) = (
+                    res.get("assetId").and_then(|v| v.as_str()),
+                    res.get("objectKey").and_then(|v| v.as_str()),
+                ) {
+                    let mime_type = res
+                        .get("mimeType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png")
+                        .to_owned();
+                    let sha256 = res
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let width = res
+                        .get("boundingBox")
+                        .and_then(|b| b.get("width"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    let height = res
+                        .get("boundingBox")
+                        .and_then(|b| b.get("height"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+
+                    assets.write().await.insert(
+                        asset_id.to_owned(),
+                        AssetRecord {
+                            id: asset_id.to_owned(),
+                            owner_subject,
+                            object_key: object_key.to_owned(),
+                            proxy_asset_id: None,
+                            mime_type,
+                            width,
+                            height,
+                            sha256,
+                            expires_at,
+                        },
+                    );
+                }
+            }
             let state = ledger
                 .commit(&entry_id)
                 .await
@@ -371,8 +496,9 @@ async fn apply_worker_event(
         _ => return,
     };
 
+    let now = Utc::now();
     event.ledger_state = Some(new_ledger_state);
-    event.timestamp = Utc::now();
+    event.timestamp = now;
 
     {
         let mut guard = jobs.write().await;
@@ -381,6 +507,7 @@ async fn apply_worker_event(
             job.stage = event.stage.clone();
             job.percent = event.percent;
             job.ledger_state = new_ledger_state;
+            job.updated_at = now;
             if let Some(err) = &event.error_code {
                 job.error_code = Some(err.clone());
             }
@@ -391,4 +518,80 @@ async fn apply_worker_event(
     }
 
     let _ = queue.publish_event(event).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig};
+    use crate::domain::models::Operation;
+
+    fn local_tiers() -> TiersConfig {
+        let mut tiers = HashMap::new();
+        tiers.insert(
+            "free".to_owned(),
+            TierPolicy {
+                quota_period: QuotaPeriod::Daily,
+                quota_limit: 5,
+                max_upload_bytes: 15_728_640,
+                max_input_megapixels: 12,
+                max_upscale_output_megapixels: 16,
+                allowed_upscale_factors: vec![2, 4],
+                max_concurrent_jobs: 2,
+                queue_lane: QueueLane::Standard,
+                allowed_execution_modes: vec!["server".to_owned()],
+                local_web_gpu_enabled: false,
+                batch_jobs_enabled: false,
+                ownership_attestation_required_for_inpaint: true,
+            },
+        );
+        TiersConfig {
+            schema_version: "1.0".to_owned(),
+            tiers,
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_sweeper_refunds_stuck_jobs() {
+        let ledger = Arc::new(QuotaLedger::new(local_tiers()));
+        let queue: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
+        let jobs = Arc::new(RwLock::new(HashMap::new()));
+
+        let res = ledger
+            .reserve("u-timeout", TierName::Free, "idem-t", "job-t")
+            .await;
+        assert!(res.is_ok());
+        if let Ok(out) = res {
+            let old_time = Utc::now() - chrono::Duration::seconds(300);
+            jobs.write().await.insert(
+                "job-t".to_owned(),
+                JobRecord {
+                    job_id: "job-t".to_owned(),
+                    owner_subject: "u-timeout".to_owned(),
+                    operation: Operation::RemoveBg,
+                    status: JobStatus::Started,
+                    stage: "birefnet_inference".to_owned(),
+                    percent: 70,
+                    queue_lane: QueueLane::Standard,
+                    ledger_entry_id: out.entry.id,
+                    ledger_state: LedgerState::Reserved,
+                    error_code: None,
+                    result: None,
+                    created_at: old_time,
+                    updated_at: old_time,
+                    expires_at: Utc::now() + chrono::Duration::minutes(30),
+                },
+            );
+        }
+
+        let refunded = sweep_timed_out_jobs(&jobs, &ledger, &queue, 120).await;
+        assert_eq!(refunded, 1);
+
+        let snap = ledger.snapshot("u-timeout", TierName::Free).await;
+        assert!(snap.is_ok());
+        if let Ok(s) = snap {
+            assert_eq!(s.reserved, 0);
+            assert_eq!(s.remaining, 5);
+        }
+    }
 }

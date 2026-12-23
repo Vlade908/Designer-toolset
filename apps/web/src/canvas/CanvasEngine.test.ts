@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  clampSplitPosition,
   clampUnit,
   computeFitTransform,
   normalizedRoiToPixels,
   screenToNormalized,
 } from "./CanvasEngine";
-import { type AssetUploadResponse, loadActiveAsset, saveActiveAsset } from "../api/client";
+import {
+  type AssetUploadResponse,
+  getTransparentExportUrl,
+  type JobResult,
+  loadActiveAsset,
+  loadActiveResult,
+  saveActiveAsset,
+  saveActiveResult,
+} from "../api/client";
 import { ptBR } from "../i18n/pt-BR";
 
 afterEach(() => {
@@ -79,6 +88,27 @@ describe("sessionStorage active asset persistence", () => {
     const past = new Date(Date.now() - 1000).toISOString();
     saveActiveAsset(sampleAsset(past));
     expect(loadActiveAsset()).toBeNull();
+  });
+
+  it("clamps split comparison position and builds transparent export url", () => {
+    expect(clampSplitPosition(-0.2)).toBe(0);
+    expect(clampSplitPosition(0.5)).toBe(0.5);
+    expect(clampSplitPosition(1.8)).toBe(1);
+
+    const url = getTransparentExportUrl("src-1", "mask-2");
+    expect(url).toBe("/api/v1/assets/src-1/export?maskAssetId=mask-2");
+
+    const sampleResult: JobResult = {
+      layerType: "mask",
+      assetId: "mask-2",
+      offset: { x: 0, y: 0 },
+      boundingBox: { width: 1200, height: 800 },
+      provenance: { model: "birefnet-fp16", modelVersion: "1.0", executionMode: "server" },
+    };
+    saveActiveResult(sampleResult);
+    expect(loadActiveResult()).toEqual(sampleResult);
+    saveActiveResult(null);
+    expect(loadActiveResult()).toBeNull();
   });
 });
 
