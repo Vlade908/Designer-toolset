@@ -76,6 +76,7 @@ Nunca commitar valores reais. Principais chaves previstas:
 - O binário `ort-wasm-simd-threaded.asyncify.wasm` gerado pelo `onnxruntime-web` tem `27.42 MiB` (`28,747,738` bytes), excedendo o limite de `25 MiB` por arquivo de provedores como Cloudflare Pages.
 - Quando `VITE_ORT_WASM_BASE_URL` aponta para um CDN/R2 (ex.: `https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/`), o build omite `assets/ort-wasm-*.wasm` de `dist/assets/` e configura `ort.env.wasm.wasmPaths` no Web Worker.
 - Quando `VITE_ORT_WASM_BASE_URL` está vazia, o build mantém o fallback local empacotado em `dist/assets/`.
+- Para publicar os binários pinados em bucket R2/S3 próprio e executar o smoke test de staging, siga [`docs/STAGING_DEPLOY.md`](STAGING_DEPLOY.md) e [`infra/scripts/publish_ort_wasm.py`](../infra/scripts/publish_ort_wasm.py).
 
 ---
 
