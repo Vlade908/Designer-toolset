@@ -309,6 +309,9 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
         return;
       }
       if (event.key === "Escape") {
+        if (engineRef.current?.cancelSmartDrag()) {
+          return;
+        }
         onRefineModeRef.current?.(false);
       }
     };
@@ -625,7 +628,11 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-            <span>{messages.refine.shortcutsHint}</span>
+            <span>
+              {tool === "smart_restore" || tool === "smart_erase"
+                ? messages.refine.smartDragHint
+                : messages.refine.shortcutsHint}
+            </span>
             {smartLimitWarning && (
               <span style={{ color: "var(--status-warn)" }}>
                 {messages.refine.smartLimitWarning}

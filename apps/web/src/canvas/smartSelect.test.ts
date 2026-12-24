@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { computeSmartSelectRegion } from "./smartSelect";
+import { MaskPatchHistory } from "./maskBrush";
+import {
+  applySmartSelectCommitToBuffer,
+  computeSmartSelectRegion,
+  computeSobelGradientMap,
+  SmartSelectSession,
+} from "./smartSelect";
 
 function fillRectRgba(
   buf: Uint8ClampedArray,
@@ -106,5 +112,118 @@ describe("smartSelect client-side region growing", () => {
     });
     expect(byIter.applied).toBe(false);
     expect(byIter.hitLimit).toBe(true);
+  });
+
+  it("caches Sobel map and matches direct computation on enclosed contours", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Uint8ClampedArray(w * h * 4);
+    fillRectRgba(img, w, 0, 0, w - 1, h - 1, 248, 248, 248);
+    fillRectRgba(img, w, 18, 18, 46, 46, 30, 30, 35);
+    fillRectRgba(img, w, 20, 20, 44, 44, 248, 248, 248);
+
+    const sobelMap = computeSobelGradientMap(img, w, h);
+    expect(sobelMap.length).toBe(w * h);
+    const direct = computeSmartSelectRegion(img, w, h, 32, 32, {
+      tolerance: 24,
+      edgeThreshold: 40,
+      maxAreaRatio: 0.45,
+    });
+    const cached = computeSmartSelectRegion(img, w, h, 32, 32, {
+      tolerance: 24,
+      edgeThreshold: 40,
+      maxAreaRatio: 0.45,
+      sobelMap,
+    });
+    expect(cached.applied).toBe(true);
+    expect(cached.pixelCount).toBe(direct.pixelCount);
+    expect(cached.rect).toEqual(direct.rect);
+  });
+
+  it("unions multi-seed drag into distinct previews, commits 1 undo patch and supports cancel", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Uint8ClampedArray(w * h * 4);
+    fillRectRgba(img, w, 0, 0, w - 1, h - 1, 245, 245, 245);
+    // Duas regiões fechadas separadas.
+    fillRectRgba(img, w, 6, 6, 24, 24, 25, 25, 30);
+    fillRectRgba(img, w, 8, 8, 22, 22, 245, 245, 245);
+    fillRectRgba(img, w, 36, 36, 54, 54, 25, 25, 30);
+    fillRectRgba(img, w, 38, 38, 52, 52, 245, 245, 245);
+
+    const sobelMap = computeSobelGradientMap(img, w, h);
+    const restoreSession = new SmartSelectSession(img, w, h, "smart_restore", {
+      tolerance: 24,
+      edgeThreshold: 40,
+      maxAreaRatio: 0.6,
+      sobelMap,
+    });
+    expect(restoreSession.addSeed(15, 15, true).changed).toBe(true);
+    expect(restoreSession.addSeed(45, 45, false).changed).toBe(true);
+
+    const previewRestore = restoreSession.buildPreviewOverlayRgba();
+    expect(previewRestore).not.toBeNull();
+    // Deve cobrir ambas as regiões na union rect.
+    expect(previewRestore?.rect.x).toBeLessThanOrEqual(8);
+    expect(
+      (previewRestore?.rect.x ?? 0) + (previewRestore?.rect.width ?? 0),
+    ).toBeGreaterThanOrEqual(52);
+
+    const eraseSession = new SmartSelectSession(img, w, h, "smart_erase", {
+      tolerance: 24,
+      edgeThreshold: 40,
+      maxAreaRatio: 0.6,
+      sobelMap,
+    });
+    eraseSession.addSeed(15, 15, true);
+    const previewErase = eraseSession.buildPreviewOverlayRgba();
+    expect(previewErase).not.toBeNull();
+    // Cores de preview distintas entre restaurar e apagar.
+    const findColoredPixel = (data: Uint8ClampedArray) => {
+      for (let i = 0; i < data.length; i += 4) {
+        if ((data[i + 3] ?? 0) > 0 && (data[i] ?? 0) !== (data[i + 1] ?? 0)) {
+          return [data[i], data[i + 1], data[i + 2]];
+        }
+      }
+      return null;
+    };
+    expect(findColoredPixel(previewRestore!.data)).not.toEqual(
+      findColoredPixel(previewErase!.data),
+    );
+
+    // Commit consolida tudo em 1 único patch de Undo.
+    const maskRgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < maskRgba.length; i += 4) {
+      maskRgba[i] = 255;
+      maskRgba[i + 1] = 255;
+      maskRgba[i + 2] = 255;
+      maskRgba[i + 3] = 0;
+    }
+    const history = new MaskPatchHistory(10);
+    const commit = restoreSession.buildCommitPatch();
+    expect(commit).not.toBeNull();
+    expect(
+      applySmartSelectCommitToBuffer(maskRgba, w, h, commit!, "smart_restore", history),
+    ).toBe(true);
+    expect(history.length).toBe(1);
+    expect(maskRgba[(15 * w + 15) * 4 + 3]).toBe(255);
+    expect(maskRgba[(45 * w + 45) * 4 + 3]).toBe(255);
+
+    // Arraste até fundo aberto dispara hitLimit sem corromper seleção prévia.
+    const guardSession = new SmartSelectSession(img, w, h, "smart_restore", {
+      tolerance: 24,
+      edgeThreshold: 40,
+      maxAreaRatio: 0.25,
+      sobelMap,
+    });
+    expect(guardSession.addSeed(15, 15, true).changed).toBe(true);
+    const prevCount = guardSession.pixelCount;
+    expect(guardSession.addSeed(2, 2, false).hitLimit).toBe(true);
+    expect(guardSession.pixelCount).toBe(prevCount);
+
+    // Cancelamento não deixa commit pendente.
+    guardSession.cancel();
+    expect(guardSession.buildCommitPatch()).toBeNull();
+    expect(guardSession.buildPreviewOverlayRgba()).toBeNull();
   });
 });

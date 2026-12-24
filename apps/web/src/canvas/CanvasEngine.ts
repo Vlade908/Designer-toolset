@@ -13,10 +13,12 @@ import {
   unionRect,
 } from "./maskBrush";
 import {
-  computeSmartSelectRegion,
+  computeSobelGradientMap,
   DEFAULT_SMART_TOLERANCE,
   MAX_SMART_TOLERANCE,
   MIN_SMART_TOLERANCE,
+  type SmartSelectMode,
+  SmartSelectSession,
 } from "./smartSelect";
 
 export type { MaskRefineState };
@@ -233,6 +235,7 @@ export class CanvasEngine {
   private readonly ctx: CanvasRenderingContext2D | null;
   private proxyBitmap: ImageBitmap | null = null;
   private proxyRgba: Uint8ClampedArray | null = null;
+  private proxySobelMap: Uint8Array | null = null;
   private baseMaskBitmap: ImageBitmap | null = null;
   private workingMaskCanvas: HTMLCanvasElement | null = null;
   private workingMaskCtx: CanvasRenderingContext2D | null = null;
@@ -254,6 +257,12 @@ export class CanvasEngine {
   private preRefineCanvas: HTMLCanvasElement | null = null;
   private strokeDirtyRect: DirtyRect | null = null;
   private pendingDirtyRect: DirtyRect | null = null;
+  private isSmartDragging = false;
+  private smartSession: SmartSelectSession | null = null;
+  private pendingSmartSeeds: Array<{ x: number; y: number; force: boolean }> = [];
+  private smartPreviewCanvas: HTMLCanvasElement | null = null;
+  private smartPreviewRect: DirtyRect | null = null;
+  private smartLimitWarnedInDrag = false;
 
   // Camada imperativa de pintura de máscara para inpainting.
   private maskDrawCanvas: HTMLCanvasElement | null = null;
@@ -390,6 +399,7 @@ export class CanvasEngine {
   }
 
   public setTool(tool: CanvasTool): void {
+    this.cancelSmartDrag();
     this.tool = tool;
     this.isDragging = false;
     this.isPainting = false;
@@ -408,9 +418,31 @@ export class CanvasEngine {
   }
 
   public setRefineMode(enabled: boolean): void {
+    if (!enabled) {
+      this.cancelSmartDrag();
+    }
     this.refineMode = enabled;
     this.syncCanvasCursor();
     this.scheduleRender();
+  }
+
+  /**
+   * Cancela uma seleção por arraste da Varinha Inteligente sem mutar a máscara nem o histórico.
+   */
+  public cancelSmartDrag(): boolean {
+    if (!this.isSmartDragging && !this.smartSession && !this.smartPreviewCanvas) {
+      return false;
+    }
+    this.smartSession?.cancel();
+    this.smartSession = null;
+    this.isSmartDragging = false;
+    this.isTouchPainting = false;
+    this.pendingSmartSeeds = [];
+    this.smartPreviewCanvas = null;
+    this.smartPreviewRect = null;
+    this.smartLimitWarnedInDrag = false;
+    this.scheduleRender();
+    return true;
   }
 
   public setBrushHardness(hardness01: number): void {
@@ -562,6 +594,7 @@ export class CanvasEngine {
   }
 
   public clear(): void {
+    this.cancelSmartDrag();
     this.proxyLoadSeq += 1;
     this.userInteracted = false;
     this.resultLayerKind = null;
@@ -633,6 +666,7 @@ export class CanvasEngine {
   }
 
   public dispose(): void {
+    this.cancelSmartDrag();
     this.disposed = true;
     this.proxyLoadSeq += 1;
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
@@ -787,29 +821,91 @@ export class CanvasEngine {
     return this.proxyRgba;
   }
 
-  private runSmartSelectAt(ix: number, iy: number, mode: "smart_restore" | "smart_erase"): void {
-    if (!this.workingMaskCanvas || !this.workingMaskCtx || !this.proxyBitmap) return;
-    const w = this.workingMaskCanvas.width;
-    const h = this.workingMaskCanvas.height;
-    if (ix < 0 || ix >= w || iy < 0 || iy >= h) return;
-
+  private ensureProxySobelMap(): Uint8Array | null {
+    if (this.proxySobelMap) return this.proxySobelMap;
+    if (!this.proxyBitmap) return null;
     const rgba = this.ensureProxyRgba();
-    if (!rgba) return;
+    if (!rgba) return null;
+    this.proxySobelMap = computeSobelGradientMap(
+      rgba,
+      this.proxyBitmap.width,
+      this.proxyBitmap.height,
+    );
+    return this.proxySobelMap;
+  }
 
-    const result = computeSmartSelectRegion(rgba, w, h, ix, iy, {
-      tolerance: this.smartTolerance,
-    });
-    if (result.hitLimit || !result.applied || !result.rect || !result.alpha) {
-      if (result.hitLimit) {
-        this.onSmartSelectLimit?.();
-      }
+  private flushPendingSmartSeeds(): void {
+    if (!this.smartSession || this.pendingSmartSeeds.length === 0) return;
+    const seeds = this.pendingSmartSeeds;
+    this.pendingSmartSeeds = [];
+    let anyChanged = false;
+    let anyLimit = false;
+    for (const seed of seeds) {
+      const res = this.smartSession.addSeed(seed.x, seed.y, seed.force);
+      if (res.changed) anyChanged = true;
+      if (res.hitLimit) anyLimit = true;
+    }
+    if (anyLimit && !this.smartLimitWarnedInDrag) {
+      this.smartLimitWarnedInDrag = true;
+      this.onSmartSelectLimit?.();
+    }
+    if (anyChanged) {
+      this.refreshSmartPreviewCanvas();
+    }
+  }
+
+  private refreshSmartPreviewCanvas(): void {
+    if (!this.smartSession) {
+      this.smartPreviewCanvas = null;
+      this.smartPreviewRect = null;
+      return;
+    }
+    const overlay = this.smartSession.buildPreviewOverlayRgba();
+    if (!overlay) {
+      this.smartPreviewCanvas = null;
+      this.smartPreviewRect = null;
+      return;
+    }
+    const c = document.createElement("canvas");
+    c.width = overlay.rect.width;
+    c.height = overlay.rect.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const img = ctx.createImageData(overlay.rect.width, overlay.rect.height);
+    img.data.set(overlay.data);
+    ctx.putImageData(img, 0, 0);
+    this.smartPreviewCanvas = c;
+    this.smartPreviewRect = overlay.rect;
+  }
+
+  private commitSmartDrag(): void {
+    if (!this.smartSession || !this.workingMaskCtx) {
+      this.cancelSmartDrag();
+      return;
+    }
+    this.flushPendingSmartSeeds();
+    const session = this.smartSession;
+    const commit = session.buildCommitPatch();
+    const mode: SmartSelectMode = session.mode;
+
+    this.smartSession = null;
+    this.isSmartDragging = false;
+    this.isTouchPainting = false;
+    this.pendingSmartSeeds = [];
+    this.smartPreviewCanvas = null;
+    this.smartPreviewRect = null;
+    this.smartLimitWarnedInDrag = false;
+
+    if (!commit) {
+      session.cancel();
+      this.scheduleRender();
       return;
     }
 
-    const rect = result.rect;
+    const rect = commit.rect;
     const before = this.workingMaskCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
     const next = this.workingMaskCtx.createImageData(rect.width, rect.height);
-    const sel = result.alpha;
+    const sel = commit.alpha;
 
     for (let i = 0; i < sel.length; i += 1) {
       const off = i * 4;
@@ -832,6 +928,7 @@ export class CanvasEngine {
       after: { width: next.width, height: next.height, data: next.data },
     });
     this.pendingDirtyRect = unionRect(this.pendingDirtyRect, rect);
+    session.cancel();
     this.notifyRefineState();
     this.scheduleRender();
   }
@@ -929,6 +1026,7 @@ export class CanvasEngine {
     if (this.proxyBitmap) this.proxyBitmap.close();
     this.proxyBitmap = next;
     this.proxyRgba = null;
+    this.proxySobelMap = null;
   }
 
   private replaceMaskBitmap(next: ImageBitmap | null): void {
@@ -1089,7 +1187,10 @@ export class CanvasEngine {
     this.syncCanvasCursor();
 
     if (this.activePointers.size === 2) {
-      // Dois dedos: cancela traço acidental e entra em modo pinch/pan.
+      // Dois dedos: cancela traço/arraste acidental e entra em modo pinch/pan.
+      if (this.isSmartDragging) {
+        this.cancelSmartDrag();
+      }
       if (this.isPainting) {
         if ((this.tool === "restore" || this.tool === "erase") && this.preRefineCanvas && this.workingMaskCtx && this.workingMaskCanvas) {
           this.workingMaskCtx.clearRect(0, 0, this.workingMaskCanvas.width, this.workingMaskCanvas.height);
@@ -1117,8 +1218,29 @@ export class CanvasEngine {
       this.workingMaskCanvas &&
       this.proxyBitmap
     ) {
+      const rgba = this.ensureProxyRgba();
+      const sobelMap = this.ensureProxySobelMap();
+      if (!rgba) return;
       const pt = this.screenToImage(event.clientX, event.clientY);
-      this.runSmartSelectAt(pt.x, pt.y, this.tool);
+      this.smartSession = new SmartSelectSession(
+        rgba,
+        this.workingMaskCanvas.width,
+        this.workingMaskCanvas.height,
+        this.tool,
+        {
+          tolerance: this.smartTolerance,
+          sobelMap: sobelMap ?? undefined,
+        },
+      );
+      this.isSmartDragging = true;
+      this.isTouchPainting = event.pointerType === "touch";
+      this.activeTouchX = pt.sx;
+      this.activeTouchY = pt.sy;
+      this.lastPaintImgX = pt.x;
+      this.lastPaintImgY = pt.y;
+      this.smartLimitWarnedInDrag = false;
+      this.pendingSmartSeeds = [{ x: pt.x, y: pt.y, force: true }];
+      this.scheduleRender();
       return;
     }
 
@@ -1202,6 +1324,20 @@ export class CanvasEngine {
       return;
     }
 
+    if (this.isSmartDragging) {
+      const pt = this.screenToImage(event.clientX, event.clientY);
+      this.lastPaintImgX = pt.x;
+      this.lastPaintImgY = pt.y;
+      this.activeTouchX = pt.sx;
+      this.activeTouchY = pt.sy;
+      if (this.pendingSmartSeeds.length >= 6) {
+        this.pendingSmartSeeds.shift();
+      }
+      this.pendingSmartSeeds.push({ x: pt.x, y: pt.y, force: false });
+      this.scheduleRender();
+      return;
+    }
+
     if (this.isPainting) {
       const pt = this.screenToImage(event.clientX, event.clientY);
       if (this.tool === "restore" || this.tool === "erase") {
@@ -1235,6 +1371,11 @@ export class CanvasEngine {
     }
     if (this.activePointers.size < 2) {
       this.lastPinchDistance = null;
+    }
+    if (this.isSmartDragging) {
+      this.commitSmartDrag();
+      this.syncCanvasCursor();
+      return;
     }
     if (this.isPainting) {
       this.isPainting = false;
@@ -1277,6 +1418,15 @@ export class CanvasEngine {
 
   private readonly handlePointerCancel = (event: PointerEvent): void => {
     this.hoverCursorVisible = false;
+    if (this.isSmartDragging) {
+      this.activePointers.delete(event.pointerId);
+      if (this.activePointers.size < 2) {
+        this.lastPinchDistance = null;
+      }
+      this.cancelSmartDrag();
+      this.syncCanvasCursor();
+      return;
+    }
     this.handlePointerUp(event);
     this.scheduleRender();
   };
@@ -1397,6 +1547,17 @@ export class CanvasEngine {
       ctx.drawImage(this.maskDrawCanvas, 0, 0, imgW, imgH);
       ctx.restore();
     }
+
+    // Preview ao vivo da Varinha Inteligente (antes do commit em pointerup).
+    if (this.smartPreviewCanvas && this.smartPreviewRect) {
+      ctx.drawImage(
+        this.smartPreviewCanvas,
+        this.smartPreviewRect.x,
+        this.smartPreviewRect.y,
+        this.smartPreviewRect.width,
+        this.smartPreviewRect.height,
+      );
+    }
   }
 
   private drawBrushRing(
@@ -1504,6 +1665,9 @@ export class CanvasEngine {
   }
 
   private render(): void {
+    if (this.isSmartDragging && this.pendingSmartSeeds.length > 0) {
+      this.flushPendingSmartSeeds();
+    }
     if (this.pendingDirtyRect) {
       const dirty = this.pendingDirtyRect;
       this.pendingDirtyRect = null;

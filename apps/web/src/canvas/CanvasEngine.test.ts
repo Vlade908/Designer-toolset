@@ -214,6 +214,7 @@ describe("i18n catalog integrity", () => {
     expect(ptBR.refine.erase.length).toBeGreaterThan(0);
     expect(ptBR.refine.smartRestore.length).toBeGreaterThan(0);
     expect(ptBR.refine.smartErase.length).toBeGreaterThan(0);
+    expect(ptBR.refine.smartDragHint.length).toBeGreaterThan(0);
     expect(ptBR.refine.smartLimitWarning.length).toBeGreaterThan(0);
   });
 });

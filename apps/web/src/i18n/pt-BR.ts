@@ -180,6 +180,7 @@ export const ptBR = {
     redo: "Refazer",
     reset: "Resetar",
     shortcutsHint: "Atalhos: R/E pincel · G ver removida · [ / ] tamanho · Espaço mover · Ctrl+Z desfazer · Esc concluir",
+    smartDragHint: "Clique ou arraste para pré-visualizar o contorno; solte para aplicar (Esc cancela).",
     smartLimitWarning: "Região sem contorno fechado (limite de segurança atingido). Reduza a tolerância ou use o pincel Restaurar/Apagar.",
   },
   canvas: {
