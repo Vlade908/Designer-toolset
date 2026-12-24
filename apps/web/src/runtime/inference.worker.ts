@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
 
+import { resolveOrtWasmPaths } from "./modelCatalog";
+
 type OrtModule = typeof import("onnxruntime-web/webgpu");
 type OrtSession = import("onnxruntime-web/webgpu").InferenceSession;
 
@@ -148,6 +150,10 @@ async function ensureSession(modelBytes?: ArrayBuffer): Promise<{ ort: OrtModule
     // Import dinâmico mantém onnxruntime-web 100% fora do bundle principal (lazy chunk).
     ortModule = await import("onnxruntime-web/webgpu");
     ortModule.env.wasm.numThreads = 1;
+    const externalWasmPaths = resolveOrtWasmPaths();
+    if (externalWasmPaths) {
+      ortModule.env.wasm.wasmPaths = externalWasmPaths;
+    }
   }
 
   if (!session || (modelBytes && modelBytes.byteLength !== cachedModelByteLength)) {

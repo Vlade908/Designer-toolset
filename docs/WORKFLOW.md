@@ -70,7 +70,12 @@
 Nunca commitar valores reais. Principais chaves previstas:
 - **Gateway:** `APP_ENV`, `HTTP_BIND`, `CORS_ALLOWED_ORIGINS`, `DATABASE_URL`, `REDIS_URL`, `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `ASSET_TTL_SECONDS`, `SIGNED_URL_TTL_SECONDS`, `IP_HASH_SALT_ROTATION_HOURS`, `TIERS_CONFIG_PATH`.
 - **Worker:** `WORKER_ENGINE` (`stub` | `pytorch` | `onnx`), `REDIS_URL`, `S3_ENDPOINT`, `S3_BUCKET`, `MODELS_DIR`, `MODELS_MANIFEST_SHA256`, `WFQ_PRIORITY_WEIGHT`, `WFQ_STANDARD_WEIGHT`, `UPSCALE_TILE_SIZE`, `UPSCALE_TILE_OVERLAP`, `INPAINT_ROI_PADDING_PX`.
-- **Frontend:** `VITE_API_BASE_URL`, `VITE_ENABLE_LOCAL_WEBGPU_FLAG`.
+- **Frontend:** `VITE_API_BASE_URL`, `VITE_ENABLE_LOCAL_WEBGPU_FLAG`, `VITE_LOCAL_MODEL_URL`, `VITE_LOCAL_MODEL_SHA256`, `VITE_ORT_WASM_BASE_URL`.
+
+### Hospedagem Estática e Binário WASM (WebGPU)
+- O binário `ort-wasm-simd-threaded.asyncify.wasm` gerado pelo `onnxruntime-web` tem `27.42 MiB` (`28,747,738` bytes), excedendo o limite de `25 MiB` por arquivo de provedores como Cloudflare Pages.
+- Quando `VITE_ORT_WASM_BASE_URL` aponta para um CDN/R2 (ex.: `https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/`), o build omite `assets/ort-wasm-*.wasm` de `dist/assets/` e configura `ort.env.wasm.wasmPaths` no Web Worker.
+- Quando `VITE_ORT_WASM_BASE_URL` está vazia, o build mantém o fallback local empacotado em `dist/assets/`.
 
 ---
 
