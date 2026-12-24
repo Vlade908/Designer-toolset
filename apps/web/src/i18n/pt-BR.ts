@@ -72,6 +72,7 @@ export const ptBR = {
     eraser: "Borracha",
     pan: "Mover",
     brushSize: "Tamanho",
+    brushSizePreview: "Prévia do diâmetro",
     undo: "Desfazer",
     redo: "Refazer",
     clear: "Limpar",

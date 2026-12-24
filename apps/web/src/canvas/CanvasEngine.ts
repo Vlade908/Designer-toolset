@@ -30,6 +30,51 @@ const MAX_MASK_HISTORY = 20;
 const LOUPE_RADIUS = 48;
 const LOUPE_ZOOM = 1.8;
 const LOUPE_OFFSET_Y = 72;
+export const MIN_BRUSH_CURSOR_RADIUS_PX = 3;
+
+/**
+ * Calcula o raio do anel de pré-visualização do pincel/borracha em pixels de tela,
+ * escalado pelo zoom atual (`brushSizePx * zoomScale / 2`) e limitado a `[min, max]`.
+ */
+export function computeBrushPreviewRadius(
+  brushSizePx: number,
+  zoomScale: number,
+  minRadiusPx = MIN_BRUSH_CURSOR_RADIUS_PX,
+  maxRadiusPx = Number.POSITIVE_INFINITY,
+): number {
+  if (
+    !Number.isFinite(brushSizePx) ||
+    !Number.isFinite(zoomScale) ||
+    brushSizePx <= 0 ||
+    zoomScale <= 0
+  ) {
+    return minRadiusPx;
+  }
+  const raw = (brushSizePx * zoomScale) / 2;
+  return Math.min(maxRadiusPx, Math.max(minRadiusPx, raw));
+}
+
+/**
+ * Determina se o anel circular de pré-visualização do pincel/borracha deve ser exibido
+ * para o ponteiro atual (mouse/caneta fora de gestos touch/pinch).
+ */
+export function shouldShowBrushCursor(
+  tool: CanvasTool,
+  hasImage: boolean,
+  pointerActive: boolean,
+  pointerType: string,
+  isTouchPainting: boolean,
+  activePointerCount: number,
+): boolean {
+  return (
+    (tool === "brush" || tool === "eraser") &&
+    hasImage &&
+    pointerActive &&
+    pointerType !== "touch" &&
+    !isTouchPainting &&
+    activePointerCount < 2
+  );
+}
 
 export function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -190,6 +235,10 @@ export class CanvasEngine {
   private lastPaintImgY = 0;
   private activeTouchX = 0;
   private activeTouchY = 0;
+  private hoverCursorX = 0;
+  private hoverCursorY = 0;
+  private hoverCursorVisible = false;
+  private hoverPointerType = "";
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDistance: number | null = null;
   private rafPending = false;
@@ -224,6 +273,7 @@ export class CanvasEngine {
     this.userInteracted = false;
     this.resize();
     this.fitToScreen();
+    this.syncCanvasCursor();
   }
 
   public async setResultLayer(
@@ -277,11 +327,16 @@ export class CanvasEngine {
     this.isDragging = false;
     this.isPainting = false;
     this.isTouchPainting = false;
+    if (tool === "pan") {
+      this.hoverCursorVisible = false;
+    }
+    this.syncCanvasCursor();
     this.scheduleRender();
   }
 
   public setBrushSize(px: number): void {
     this.brushSizePx = Math.min(160, Math.max(4, Math.round(px)));
+    this.scheduleRender();
   }
 
   public setViewMode(mode: CompareViewMode): void {
@@ -373,7 +428,9 @@ export class CanvasEngine {
     this.maskDrawCtx = null;
     this.maskHistory = [];
     this.maskHistoryIndex = -1;
+    this.hoverCursorVisible = false;
     this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
+    this.syncCanvasCursor();
     this.notifyZoom();
     this.notifyMaskState();
     this.scheduleRender();
@@ -431,8 +488,10 @@ export class CanvasEngine {
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointermove", this.handlePointerMove);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
-    this.canvas.removeEventListener("pointercancel", this.handlePointerUp);
+    this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.removeEventListener("pointerleave", this.handlePointerLeave);
     this.canvas.removeEventListener("wheel", this.handleWheel);
+    this.canvas.style.cursor = "";
     this.replaceBitmap(null);
     this.replaceMaskBitmap(null);
     this.replaceResultRasterBitmap(null);
@@ -573,11 +632,27 @@ export class CanvasEngine {
     return this.checkerboardPattern;
   }
 
+  private isBrushCursorActive(): boolean {
+    return shouldShowBrushCursor(
+      this.tool,
+      this.proxyBitmap !== null,
+      this.hoverCursorVisible,
+      this.hoverPointerType,
+      this.isTouchPainting,
+      this.activePointers.size,
+    );
+  }
+
+  private syncCanvasCursor(): void {
+    this.canvas.style.cursor = this.isBrushCursorActive() ? "none" : "";
+  }
+
   private bindEvents(): void {
     this.canvas.addEventListener("pointerdown", this.handlePointerDown);
     this.canvas.addEventListener("pointermove", this.handlePointerMove);
     this.canvas.addEventListener("pointerup", this.handlePointerUp);
-    this.canvas.addEventListener("pointercancel", this.handlePointerUp);
+    this.canvas.addEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.addEventListener("pointerleave", this.handlePointerLeave);
     this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
   }
 
@@ -599,7 +674,7 @@ export class CanvasEngine {
     mctx.save();
     mctx.lineCap = "round";
     mctx.lineJoin = "round";
-    mctx.lineWidth = this.brushSizePx / Math.max(this.transform.scale, 0.25);
+    mctx.lineWidth = this.brushSizePx;
     if (this.tool === "eraser") {
       mctx.globalCompositeOperation = "destination-out";
       mctx.strokeStyle = "rgba(0,0,0,1)";
@@ -618,6 +693,18 @@ export class CanvasEngine {
     this.canvas.setPointerCapture(event.pointerId);
     this.activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
+    if (event.pointerType === "touch") {
+      this.hoverCursorVisible = false;
+      this.hoverPointerType = "touch";
+    } else {
+      const rect = this.canvas.getBoundingClientRect();
+      this.hoverCursorX = event.clientX - rect.left;
+      this.hoverCursorY = event.clientY - rect.top;
+      this.hoverPointerType = event.pointerType;
+      this.hoverCursorVisible = true;
+    }
+    this.syncCanvasCursor();
+
     if (this.activePointers.size === 2) {
       // Dois dedos: cancela traço acidental e entra em modo pinch/pan.
       if (this.isPainting && this.preStrokeSnapshot && this.maskDrawCtx) {
@@ -628,6 +715,7 @@ export class CanvasEngine {
       this.preStrokeSnapshot = null;
       this.isDragging = false;
       this.lastPinchDistance = this.computePinchDistance();
+      this.syncCanvasCursor();
       this.scheduleRender();
       return;
     }
@@ -646,6 +734,7 @@ export class CanvasEngine {
       this.activeTouchY = pt.sy;
       this.lastPaintImgX = pt.x;
       this.lastPaintImgY = pt.y;
+      this.syncCanvasCursor();
       this.drawMaskStroke(pt.x, pt.y, pt.x + 0.01, pt.y + 0.01);
       this.scheduleRender();
       return;
@@ -657,6 +746,18 @@ export class CanvasEngine {
   };
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
+    if (event.pointerType !== "touch") {
+      const rect = this.canvas.getBoundingClientRect();
+      this.hoverCursorX = event.clientX - rect.left;
+      this.hoverCursorY = event.clientY - rect.top;
+      this.hoverPointerType = event.pointerType;
+      this.hoverCursorVisible = true;
+      this.syncCanvasCursor();
+      if (this.isBrushCursorActive() && !this.activePointers.has(event.pointerId)) {
+        this.scheduleRender();
+      }
+    }
+
     if (!this.activePointers.has(event.pointerId)) return;
     this.activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
@@ -695,6 +796,9 @@ export class CanvasEngine {
 
   private readonly handlePointerUp = (event: PointerEvent): void => {
     this.activePointers.delete(event.pointerId);
+    if (event.pointerType === "touch") {
+      this.hoverCursorVisible = false;
+    }
     if (this.activePointers.size < 2) {
       this.lastPinchDistance = null;
     }
@@ -703,11 +807,26 @@ export class CanvasEngine {
       this.isTouchPainting = false;
       this.preStrokeSnapshot = null;
       this.pushMaskSnapshot();
+      this.syncCanvasCursor();
       this.scheduleRender();
+      return;
     }
     if (this.activePointers.size === 0) {
       this.isDragging = false;
     }
+    this.syncCanvasCursor();
+  };
+
+  private readonly handlePointerCancel = (event: PointerEvent): void => {
+    this.hoverCursorVisible = false;
+    this.handlePointerUp(event);
+    this.scheduleRender();
+  };
+
+  private readonly handlePointerLeave = (): void => {
+    this.hoverCursorVisible = false;
+    this.syncCanvasCursor();
+    this.scheduleRender();
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
@@ -810,6 +929,43 @@ export class CanvasEngine {
     }
   }
 
+  private drawBrushRing(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    radius: number,
+    tool: "brush" | "eraser",
+  ): void {
+    ctx.save();
+    const dash = tool === "eraser" ? [5, 4] : [];
+    ctx.strokeStyle = "rgba(9, 9, 11, 0.88)";
+    ctx.lineWidth = 3;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#fafafa";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawBrushCursor(ctx: CanvasRenderingContext2D): void {
+    if (!this.isBrushCursorActive()) return;
+    const radius = computeBrushPreviewRadius(this.brushSizePx, this.transform.scale);
+    this.drawBrushRing(
+      ctx,
+      this.hoverCursorX,
+      this.hoverCursorY,
+      radius,
+      this.tool === "eraser" ? "eraser" : "brush",
+    );
+  }
+
   private drawTouchLoupe(ctx: CanvasRenderingContext2D): void {
     if (!this.isTouchPainting || !this.proxyBitmap) return;
     const tx = this.activeTouchX;
@@ -835,21 +991,28 @@ export class CanvasEngine {
     this.drawSceneContents(ctx);
     ctx.restore();
 
-    // Borda externa e retículo central do pincel.
+    // Borda externa e anel duplo de alto contraste do pincel/borracha.
     ctx.save();
     ctx.strokeStyle = "#f4f4f5";
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(lx, ly, LOUPE_RADIUS, 0, Math.PI * 2);
     ctx.stroke();
-
-    const reticleRadius = (this.brushSizePx / 2) * LOUPE_ZOOM;
-    ctx.strokeStyle = this.tool === "eraser" ? "#f59e0b" : "#22c55e";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(lx, ly, Math.min(LOUPE_RADIUS - 4, Math.max(3, reticleRadius)), 0, Math.PI * 2);
-    ctx.stroke();
     ctx.restore();
+
+    const reticleRadius = computeBrushPreviewRadius(
+      this.brushSizePx,
+      this.transform.scale * LOUPE_ZOOM,
+      MIN_BRUSH_CURSOR_RADIUS_PX,
+      LOUPE_RADIUS - 4,
+    );
+    this.drawBrushRing(
+      ctx,
+      lx,
+      ly,
+      reticleRadius,
+      this.tool === "eraser" ? "eraser" : "brush",
+    );
   }
 
   private render(): void {
@@ -869,5 +1032,6 @@ export class CanvasEngine {
     ctx.restore();
 
     this.drawTouchLoupe(ctx);
+    this.drawBrushCursor(ctx);
   }
 }

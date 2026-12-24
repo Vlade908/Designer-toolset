@@ -158,10 +158,14 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
 
   const hasResult = Boolean(resultUrl && resultLayerKind);
   const showBackdropPicker = resultLayerKind === "mask";
-  const cursorClass =
-    tool === "brush" || tool === "eraser"
+  const cursorClass = !proxyUrl
+    ? "cursor-default"
+    : tool === "brush" || tool === "eraser"
       ? "cursor-crosshair"
       : "cursor-grab active:cursor-grabbing";
+  const previewDiameterPx = Math.round(
+    6 + ((Math.min(120, Math.max(8, brushSize)) - 8) / (120 - 8)) * 20,
+  );
 
   return (
     <section
@@ -302,6 +306,27 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
               className="w-24"
             />
             <span className="w-8 font-mono">{brushSize}px</span>
+            <span
+              aria-hidden="true"
+              title={messages.mask.brushSizePreview}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded border"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <span
+                className="block rounded-full"
+                style={{
+                  width: `${previewDiameterPx}px`,
+                  height: `${previewDiameterPx}px`,
+                  borderWidth: "1.5px",
+                  borderStyle: tool === "eraser" ? "dashed" : "solid",
+                  borderColor: "var(--text-primary)",
+                  boxShadow: "0 0 0 1px var(--bg-surface)",
+                }}
+              />
+            </span>
           </label>
 
           <div className="flex items-center gap-1 ml-auto">

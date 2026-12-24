@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   clampSplitPosition,
   clampUnit,
+  computeBrushPreviewRadius,
   computeFitTransform,
   computeNormalizedBoundsFromAlpha,
+  MIN_BRUSH_CURSOR_RADIUS_PX,
   normalizedRoiToPixels,
   screenToNormalized,
+  shouldShowBrushCursor,
 } from "./CanvasEngine";
 import {
   type AssetUploadResponse,
@@ -147,9 +150,35 @@ describe("sessionStorage active asset persistence", () => {
   });
 });
 
+describe("CanvasEngine brush cursor preview helpers", () => {
+  it("scales brush preview radius by zoom and enforces min/max clamps", () => {
+    expect(computeBrushPreviewRadius(40, 1)).toBe(20);
+    expect(computeBrushPreviewRadius(40, 2.5)).toBe(50);
+    expect(computeBrushPreviewRadius(40, 0.25)).toBe(5);
+    expect(computeBrushPreviewRadius(4, 0.5)).toBe(MIN_BRUSH_CURSOR_RADIUS_PX);
+    expect(computeBrushPreviewRadius(0, 1)).toBe(MIN_BRUSH_CURSOR_RADIUS_PX);
+    expect(computeBrushPreviewRadius(Number.NaN, 1)).toBe(MIN_BRUSH_CURSOR_RADIUS_PX);
+    expect(computeBrushPreviewRadius(40, -1)).toBe(MIN_BRUSH_CURSOR_RADIUS_PX);
+    // Clamping máximo para retículo dentro da lupa touch
+    expect(computeBrushPreviewRadius(120, 1.8, MIN_BRUSH_CURSOR_RADIUS_PX, 44)).toBe(44);
+  });
+
+  it("controls brush ring visibility strictly by tool, image, pointer type and gesture state", () => {
+    expect(shouldShowBrushCursor("brush", true, true, "mouse", false, 0)).toBe(true);
+    expect(shouldShowBrushCursor("eraser", true, true, "pen", false, 1)).toBe(true);
+    expect(shouldShowBrushCursor("pan", true, true, "mouse", false, 0)).toBe(false);
+    expect(shouldShowBrushCursor("brush", false, true, "mouse", false, 0)).toBe(false);
+    expect(shouldShowBrushCursor("brush", true, false, "mouse", false, 0)).toBe(false);
+    expect(shouldShowBrushCursor("brush", true, true, "touch", false, 1)).toBe(false);
+    expect(shouldShowBrushCursor("brush", true, true, "mouse", true, 1)).toBe(false);
+    expect(shouldShowBrushCursor("eraser", true, true, "mouse", false, 2)).toBe(false);
+  });
+});
+
 describe("i18n catalog integrity", () => {
   it("contains non-empty strings across top-level message namespaces", () => {
     expect(ptBR.operations.inpaint).toContain("Remoção de Objetos");
+    expect(ptBR.mask.brushSizePreview.length).toBeGreaterThan(0);
     expect(ptBR.errors["errors.job.ownershipAttestationRequired"].length).toBeGreaterThan(0);
     expect(ptBR.job.ledgerStates.refunded.length).toBeGreaterThan(0);
   });
