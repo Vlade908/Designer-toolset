@@ -8,12 +8,12 @@ use axum::{
     Json,
 };
 use chrono::{Duration, Utc};
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{Stream, StreamExt};
 use serde_json::Value;
-use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
 use crate::config::TierPolicy;
+use crate::domain::ephemeral::JobTransition;
 use crate::domain::models::{
     CreateJobRequest, CreateJobResponse, ExecutionMode, JobEvent, JobRecord, JobStatus,
     JobStatusResponse, LedgerState, Operation, QueueMessage,
@@ -135,17 +135,17 @@ pub async fn create_job(
     }
 
     // Valida posse do asset fonte (anti-IDOR).
-    let source = {
-        let guard = state.assets.read().await;
-        guard.get(&req.source_asset_id).cloned()
-    }
-    .ok_or_else(|| {
-        AppError::not_found(
-            "ASSET_NOT_FOUND",
-            "errors.asset.notFound",
-            "sourceAssetId não encontrado",
-        )
-    })?;
+    let source = state
+        .ephemeral
+        .get_asset(&req.source_asset_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found(
+                "ASSET_NOT_FOUND",
+                "errors.asset.notFound",
+                "sourceAssetId não encontrado",
+            )
+        })?;
     if source.owner_subject != identity.subject || source.expires_at < Utc::now() {
         return Err(AppError::not_found(
             "ASSET_NOT_FOUND",
@@ -159,17 +159,17 @@ pub async fn create_job(
     }
 
     let mask_object_key = if let Some(mask_id) = &req.mask_asset_id {
-        let mask = {
-            let guard = state.assets.read().await;
-            guard.get(mask_id).cloned()
-        }
-        .ok_or_else(|| {
-            AppError::not_found(
-                "MASK_ASSET_NOT_FOUND",
-                "errors.asset.notFound",
-                "maskAssetId não encontrado",
-            )
-        })?;
+        let mask = state
+            .ephemeral
+            .get_asset(mask_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::not_found(
+                    "MASK_ASSET_NOT_FOUND",
+                    "errors.asset.notFound",
+                    "maskAssetId não encontrado",
+                )
+            })?;
         if mask.owner_subject != identity.subject {
             return Err(AppError::not_found(
                 "MASK_ASSET_NOT_FOUND",
@@ -226,12 +226,13 @@ pub async fn create_job(
 
     if reserve.reused_idempotency {
         let existing_job_id = reserve.entry.job_id.clone();
-        let reused_expires_at = {
-            let guard = state.jobs.read().await;
-            guard
-                .get(&existing_job_id)
-                .map_or(reserve.entry.expires_at, |j| j.expires_at)
-        };
+        let reused_expires_at = state
+            .ephemeral
+            .get_job(&existing_job_id)
+            .await
+            .ok()
+            .flatten()
+            .map_or(reserve.entry.expires_at, |j| j.expires_at);
         return Ok((
             StatusCode::ACCEPTED,
             Json(CreateJobResponse {
@@ -262,11 +263,7 @@ pub async fn create_job(
         expires_at,
     };
 
-    state
-        .jobs
-        .write()
-        .await
-        .insert(candidate_job_id.clone(), job_record);
+    state.ephemeral.put_job(job_record).await?;
 
     // Fases 0–3: mesmo quando o cliente pede local_webgpu ou auto, o fallback efetivo é server-side (ADR-0002).
     let effective_execution_mode = match req.execution_mode {
@@ -295,12 +292,21 @@ pub async fn create_job(
     if let Err(err) = state.queue.enqueue(&msg).await {
         // Estorno automático garantido se não for possível publicar na fila.
         let _ = state.ledger.refund(&reserve.entry.id, "enqueue_failed").await;
-        if let Some(job) = state.jobs.write().await.get_mut(&candidate_job_id) {
-            job.status = JobStatus::Failed;
-            job.stage = "enqueue_failed".to_owned();
-            job.ledger_state = LedgerState::Refunded;
-            job.error_code = Some("ENQUEUE_FAILED".to_owned());
-        }
+        let _ = state
+            .ephemeral
+            .update_job_if_non_terminal(
+                &candidate_job_id,
+                JobTransition {
+                    status: JobStatus::Failed,
+                    stage: "enqueue_failed".to_owned(),
+                    percent: Some(0),
+                    ledger_state: LedgerState::Refunded,
+                    error_code: Some("ENQUEUE_FAILED".to_owned()),
+                    result: None,
+                    updated_at: Utc::now(),
+                },
+            )
+            .await;
         return Err(err);
     }
 
@@ -336,11 +342,11 @@ pub async fn get_job(
     Path(job_id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
-    let job = {
-        let guard = state.jobs.read().await;
-        guard.get(&job_id).cloned()
-    }
-    .ok_or_else(|| AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado"))?;
+    let job = state
+        .ephemeral
+        .get_job(&job_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado"))?;
 
     if job.owner_subject != identity.subject {
         return Err(AppError::not_found(
@@ -360,8 +366,7 @@ pub async fn cancel_job(
 ) -> Result<Json<JobStatusResponse>, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
     let (ledger_entry_id, was_terminal) = {
-        let guard = state.jobs.read().await;
-        let job = guard.get(&job_id).ok_or_else(|| {
+        let job = state.ephemeral.get_job(&job_id).await?.ok_or_else(|| {
             AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado")
         })?;
         if job.owner_subject != identity.subject {
@@ -371,50 +376,56 @@ pub async fn cancel_job(
                 "job não encontrado",
             ));
         }
-        (job.ledger_entry_id.clone(), job.status.is_terminal())
+        (job.ledger_entry_id, job.status.is_terminal())
     };
 
     if !was_terminal {
-        let _ = state
-            .queue
-            .mark_cancelled(&job_id, state.config.asset_ttl_seconds)
-            .await;
-        let new_state = state
-            .ledger
-            .refund(&ledger_entry_id, "user_cancelled")
-            .await
-            .unwrap_or(LedgerState::Refunded);
-
         let now = Utc::now();
-        {
-            let mut guard = state.jobs.write().await;
-            if let Some(job) = guard.get_mut(&job_id) {
-                if !job.status.is_terminal() {
-                    job.status = JobStatus::Cancelled;
-                    job.stage = "cancelled".to_owned();
-                    job.ledger_state = new_state;
-                    job.updated_at = now;
-                }
-            }
+        let updated_opt = state
+            .ephemeral
+            .update_job_if_non_terminal(
+                &job_id,
+                JobTransition {
+                    status: JobStatus::Cancelled,
+                    stage: "cancelled".to_owned(),
+                    percent: None,
+                    ledger_state: LedgerState::Refunded,
+                    error_code: None,
+                    result: None,
+                    updated_at: now,
+                },
+            )
+            .await?;
+
+        if updated_opt.is_some() {
+            let _ = state
+                .queue
+                .mark_cancelled(&job_id, state.config.asset_ttl_seconds)
+                .await;
+            let new_state = state
+                .ledger
+                .refund(&ledger_entry_id, "user_cancelled")
+                .await
+                .unwrap_or(LedgerState::Refunded);
+            let cancelled_event = JobEvent {
+                job_id: job_id.clone(),
+                event: "job.cancelled".to_owned(),
+                stage: "cancelled".to_owned(),
+                percent: 0,
+                ledger_state: Some(new_state),
+                error_code: None,
+                result: None,
+                timestamp: now,
+            };
+            let _ = state.queue.publish_event(&cancelled_event).await;
         }
-        let cancelled_event = JobEvent {
-            job_id: job_id.clone(),
-            event: "job.cancelled".to_owned(),
-            stage: "cancelled".to_owned(),
-            percent: 0,
-            ledger_state: Some(new_state),
-            error_code: None,
-            result: None,
-            timestamp: now,
-        };
-        let _ = state.queue.publish_event(&cancelled_event).await;
     }
 
-    let updated = {
-        let guard = state.jobs.read().await;
-        guard.get(&job_id).cloned()
-    }
-    .ok_or_else(|| AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado"))?;
+    let updated = state
+        .ephemeral
+        .get_job(&job_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado"))?;
 
     Ok(Json(JobStatusResponse::from(&updated)))
 }
@@ -426,8 +437,7 @@ pub async fn job_events_sse(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
     {
-        let guard = state.jobs.read().await;
-        let job = guard.get(&job_id).ok_or_else(|| {
+        let job = state.ephemeral.get_job(&job_id).await?.ok_or_else(|| {
             AppError::not_found("JOB_NOT_FOUND", "errors.job.notFound", "job não encontrado")
         })?;
         if job.owner_subject != identity.subject {
@@ -445,32 +455,21 @@ pub async fn job_events_sse(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let rx = state.queue.subscribe(&job_id).await;
-    let replay = state.queue.events_since(&job_id, last_event_id).await?;
+    let event_stream = state
+        .queue
+        .event_stream(&job_id, last_event_id)
+        .await?
+        .map(|stored| {
+            let json = serde_json::to_string(&stored.event).unwrap_or_else(|_| "{}".to_owned());
+            Ok::<Event, Infallible>(
+                Event::default()
+                    .id(stored.id)
+                    .event(stored.event.event)
+                    .data(json),
+            )
+        });
 
-    let replay_stream = stream::iter(replay).map(|stored| {
-        let json = serde_json::to_string(&stored.event).unwrap_or_else(|_| "{}".to_owned());
-        Ok::<Event, Infallible>(
-            Event::default()
-                .id(stored.id)
-                .event(stored.event.event)
-                .data(json),
-        )
-    });
-
-    let live_stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        let stored = msg.ok()?;
-        let json = serde_json::to_string(&stored.event).unwrap_or_else(|_| "{}".to_owned());
-        Some(Ok::<Event, Infallible>(
-            Event::default()
-                .id(stored.id)
-                .event(stored.event.event)
-                .data(json),
-        ))
-    });
-
-    let combined = replay_stream.chain(live_stream);
-    Ok(Sse::new(combined).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(event_stream).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]

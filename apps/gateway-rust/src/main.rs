@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use gdet_gateway::adapters::{
@@ -11,12 +10,14 @@ use gdet_gateway::adapters::{
         spawn_job_timeout_sweeper, spawn_worker_event_reconciler, InMemoryQueue, JobQueue,
         RedisStreamQueue,
     },
+    redis_state::RedisEphemeralStore,
     storage::{InMemoryStorage, ObjectStorage, S3Storage},
 };
 use gdet_gateway::config::AppConfig;
 use gdet_gateway::domain::billing::{
     BillingStore, InMemoryBillingStore, InMemorySessionStore, SessionStore,
 };
+use gdet_gateway::domain::ephemeral::{EphemeralStateStore, InMemoryEphemeralStore};
 use gdet_gateway::domain::ledger::{LedgerStore, QuotaLedger};
 use gdet_gateway::http::{build_router, AppState};
 
@@ -73,9 +74,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         };
 
-    let assets = Arc::new(RwLock::new(HashMap::new()));
-    let jobs = Arc::new(RwLock::new(HashMap::new()));
-
     let storage: Arc<dyn ObjectStorage> = if config.storage_backend.eq_ignore_ascii_case("memory") {
         Arc::new(InMemoryStorage::default())
     } else {
@@ -88,37 +86,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)
     };
 
-    let queue: Arc<dyn JobQueue> = if config.queue_backend.eq_ignore_ascii_case("memory") {
-        let q: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
-        spawn_job_timeout_sweeper(
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-            Arc::clone(&q),
-            config.job_timeout_seconds,
-        );
-        q
-    } else {
-        let redis_queue = Arc::new(RedisStreamQueue::new(
-            &config.redis_url,
-            config.sse_replay_max_events,
-            config.asset_ttl_seconds,
-        )?);
-        let q_dyn: Arc<dyn JobQueue> = redis_queue.clone();
-        spawn_worker_event_reconciler(
-            redis_queue.client().clone(),
-            Arc::clone(&jobs),
-            Arc::clone(&assets),
-            Arc::clone(&ledger),
-            Arc::clone(&q_dyn),
-        );
-        spawn_job_timeout_sweeper(
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-            q_dyn,
-            config.job_timeout_seconds,
-        );
-        redis_queue
-    };
+    let (queue, ephemeral): (Arc<dyn JobQueue>, Arc<dyn EphemeralStateStore>) =
+        if config.queue_backend.eq_ignore_ascii_case("memory") {
+            let q: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
+            let e: Arc<dyn EphemeralStateStore> = Arc::new(InMemoryEphemeralStore::default());
+            spawn_job_timeout_sweeper(
+                Arc::clone(&e),
+                Arc::clone(&ledger),
+                Arc::clone(&q),
+                config.job_timeout_seconds,
+            );
+            (q, e)
+        } else {
+            let redis_queue = Arc::new(RedisStreamQueue::new(
+                &config.redis_url,
+                config.sse_replay_max_events,
+                config.asset_ttl_seconds,
+            )?);
+            let q_dyn: Arc<dyn JobQueue> = redis_queue.clone();
+            let e: Arc<dyn EphemeralStateStore> =
+                Arc::new(RedisEphemeralStore::from_client(redis_queue.client().clone()));
+            spawn_worker_event_reconciler(
+                redis_queue.client().clone(),
+                Arc::clone(&e),
+                Arc::clone(&ledger),
+                Arc::clone(&q_dyn),
+            );
+            spawn_job_timeout_sweeper(
+                Arc::clone(&e),
+                Arc::clone(&ledger),
+                q_dyn.clone(),
+                config.job_timeout_seconds,
+            );
+            (q_dyn, e)
+        };
 
     let state = AppState {
         config: Arc::clone(&config),
@@ -129,8 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         db_health,
         storage,
         queue,
-        assets,
-        jobs,
+        ephemeral,
         sanitizer_semaphore: Arc::new(Semaphore::new(config.sanitizer_max_concurrency)),
     };
 

@@ -4,7 +4,6 @@ pub mod entitlements;
 pub mod health;
 pub mod jobs;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -17,7 +16,7 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     set_header::SetResponseHeaderLayer,
@@ -27,8 +26,8 @@ use tower_http::{
 use crate::adapters::{billing::BillingProvider, queue::JobQueue, storage::ObjectStorage};
 use crate::config::{AppConfig, TierName};
 use crate::domain::billing::{BillingStore, SessionStore};
+use crate::domain::ephemeral::EphemeralStateStore;
 use crate::domain::ledger::LedgerStore;
-use crate::domain::models::{AssetRecord, JobRecord};
 use crate::error::AppError;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -46,8 +45,7 @@ pub struct AppState {
     pub db_health: Option<crate::adapters::db::PgStore>,
     pub storage: Arc<dyn ObjectStorage>,
     pub queue: Arc<dyn JobQueue>,
-    pub assets: Arc<RwLock<HashMap<String, AssetRecord>>>,
-    pub jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+    pub ephemeral: Arc<dyn EphemeralStateStore>,
     pub sanitizer_semaphore: Arc<Semaphore>,
 }
 
