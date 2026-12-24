@@ -51,3 +51,18 @@ export function isLocalWebGpuFlagEnabled(): boolean {
   const normalized = raw.toLowerCase();
   return normalized !== "false" && normalized !== "0" && normalized !== "off";
 }
+
+/**
+ * Resolve a base URL externa (CDN/R2) para os binários `.wasm` do `onnxruntime-web`.
+ * Quando vazia/indefinida, retorna `undefined` para usar o fallback local empacotado pelo Vite.
+ */
+export function resolveOrtWasmPaths(
+  rawOverride: string | undefined = readEnv("VITE_ORT_WASM_BASE_URL"),
+): string | undefined {
+  const trimmed = rawOverride?.trim();
+  if (!trimmed) return undefined;
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("/")) {
+    return undefined;
+  }
+  return trimmed.endsWith("/") ? trimmed : `${trimmed}/`;
+}

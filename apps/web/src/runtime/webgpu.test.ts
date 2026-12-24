@@ -26,7 +26,11 @@ import {
   readCachedModel,
   verifyModelSha256,
 } from "./modelCache";
-import { LOCAL_BIREFNET_LITE_MODEL, type LocalModelSpec } from "./modelCatalog";
+import {
+  LOCAL_BIREFNET_LITE_MODEL,
+  type LocalModelSpec,
+  resolveOrtWasmPaths,
+} from "./modelCatalog";
 import { ptBR } from "../i18n/pt-BR";
 
 function createMemoryStorage(): ModelCacheStorage {
@@ -347,5 +351,19 @@ describe("Local inference pure tensor math and catalog", () => {
       message: "no kernel found for Sub",
     });
     warnSpy.mockRestore();
+  });
+
+  it("resolves external ORT wasmPaths with trailing slash and safe local fallback", () => {
+    expect(resolveOrtWasmPaths("")).toBeUndefined();
+    expect(resolveOrtWasmPaths("   ")).toBeUndefined();
+    expect(resolveOrtWasmPaths(undefined)).toBeUndefined();
+    expect(resolveOrtWasmPaths("relative/path")).toBeUndefined();
+    expect(resolveOrtWasmPaths("https://cdn.example.com/ort/1.31.1")).toBe(
+      "https://cdn.example.com/ort/1.31.1/",
+    );
+    expect(resolveOrtWasmPaths("https://cdn.example.com/ort/1.31.1/")).toBe(
+      "https://cdn.example.com/ort/1.31.1/",
+    );
+    expect(resolveOrtWasmPaths("/static/ort")).toBe("/static/ort/");
   });
 });
