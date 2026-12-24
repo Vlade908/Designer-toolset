@@ -43,6 +43,7 @@ import {
   createLocalProxyPreview,
   LocalInferenceError,
   LocalWebGpuRunner,
+  logWebGpuDevDiagnostic,
 } from "./runtime/localInference";
 import {
   type CachedModelInfo,
@@ -110,6 +111,7 @@ export function App() {
   const [modelDownloading, setModelDownloading] = useState(false);
   const [modelDownloadPercent, setModelDownloadPercent] = useState(0);
   const [clearingCache, setClearingCache] = useState(false);
+  const [localSessionWarmed, setLocalSessionWarmed] = useState(false);
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
   const [activeResult, setActiveResult] = useState<JobResult | null>(null);
@@ -165,16 +167,12 @@ export function App() {
     let active = true;
     const flagEnabled = isLocalWebGpuFlagEnabled();
     void (async () => {
-      const [cap, cache] = await Promise.all([
+      const [cap] = await Promise.all([
         detectWebGpuCapability({ flagEnabled }),
         refreshModelCacheInfo(),
       ]);
       if (!active) return;
       setWebgpuCap(cap);
-      // Opt-in estrito: só ativa automaticamente se o modelo já estiver no cache OPFS local.
-      if (cap.supported && cache.cached) {
-        setExecutionPref("local_webgpu");
-      }
     })();
     return () => {
       active = false;
@@ -453,6 +451,7 @@ export function App() {
     try {
       await clearModelCache(LOCAL_BIREFNET_LITE_MODEL);
       runnerRef.current?.dispose();
+      setLocalSessionWarmed(false);
       await refreshModelCacheInfo();
       setNotice(messages.webgpu.cacheCleared);
     } finally {
@@ -565,6 +564,7 @@ export function App() {
             );
           },
         );
+        setLocalSessionWarmed(true);
         localMaskUrlRef.current = output.maskUrl;
         setLocalMaskBlob(output.maskBlob);
         setLocalMaskUrl(output.maskUrl);
@@ -595,8 +595,10 @@ export function App() {
         });
         return;
       } catch (err) {
+        logWebGpuDevDiagnostic(err);
         // Fallback direto para Nuvem · GPU (sem cair para WASM CPU lento).
         runnerRef.current?.dispose();
+        setLocalSessionWarmed(false);
         setWebgpuDegraded(true);
         setExecutionPref("server");
 
@@ -923,7 +925,7 @@ export function App() {
                   className="grid grid-cols-2 overflow-hidden rounded border"
                   style={{ borderColor: "var(--border-strong)" }}
                 >
-                  {(["local_webgpu", "server"] as const).map((mode) => {
+                  {(["server", "local_webgpu"] as const).map((mode) => {
                     const active = executionPref === mode;
                     return (
                       <button
@@ -1006,6 +1008,11 @@ export function App() {
                           {formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)})
                         </button>
                       </>
+                    )}
+                    {!localSessionWarmed && (
+                      <p style={{ color: "var(--text-secondary)" }}>
+                        {messages.webgpu.coldStartHint}
+                      </p>
                     )}
                   </div>
                 )}

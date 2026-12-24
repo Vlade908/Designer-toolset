@@ -2,12 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 import {
   detectWebGpuCapability,
   MIN_WEBGPU_BUFFER_BYTES,
+  MIN_WEBGPU_STORAGE_BUFFERS,
   resolveExecutionMode,
 } from "./capabilities";
 import {
+  DEFAULT_COLD_TIMEOUT_MS,
+  DEFAULT_INFERENCE_TIMEOUT_MS,
   float16BitsToFloat32,
   float32ToFloat16Bits,
+  LocalInferenceError,
   logitsToAlphaRgba,
+  logWebGpuDevDiagnostic,
   normalizeRgbToNchwFloat32,
 } from "./localInference";
 import {
@@ -120,6 +125,26 @@ describe("WebGPU capability detection and fallback routing", () => {
         })
       ).reason,
     ).toBe("low_buffer_limit");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 8,
+          gpu: {
+            requestAdapter: async () => ({
+              limits: {
+                maxBufferSize: MIN_WEBGPU_BUFFER_BYTES,
+                maxStorageBuffersPerShaderStage: MIN_WEBGPU_STORAGE_BUFFERS - 1,
+              },
+              requestDevice: async () => ({}),
+            }),
+          },
+        })
+      ).reason,
+    ).toBe("low_storage_buffers");
 
     expect(
       (
@@ -256,7 +281,7 @@ describe("Model cache and SHA-256 integrity", () => {
 
     await clearModelCache(spec, storage);
     expect((await getCachedModelInfo(spec, storage)).cached).toBe(false);
-    expect(formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)).toBe("109 MB");
+    expect(formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)).toBe("118 MB");
   });
 });
 
@@ -289,11 +314,38 @@ describe("Local inference pure tensor math and catalog", () => {
     expect(fromProbs[11]).toBe(255);
   });
 
-  it("pins permissive MIT BiRefNet-lite catalog and i18n strings", () => {
+  it("pins permissive MIT BiRefNet-lite WebGPU-patched catalog and i18n strings", () => {
     expect(LOCAL_BIREFNET_LITE_MODEL.license).toBe("MIT");
-    expect(LOCAL_BIREFNET_LITE_MODEL.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(LOCAL_BIREFNET_LITE_MODEL.cacheKey).toContain("webgpu");
+    expect(LOCAL_BIREFNET_LITE_MODEL.sha256).toBe(
+      "2290313b335cfdb867eefac47b46aa2b225793fc3deb4da8dbc86e71e9cff2d7",
+    );
+    expect(DEFAULT_COLD_TIMEOUT_MS).toBe(120_000);
+    expect(DEFAULT_INFERENCE_TIMEOUT_MS).toBe(60_000);
     expect(ptBR.webgpu.localMode.length).toBeGreaterThan(0);
+    expect(ptBR.webgpu.coldStartHint.length).toBeGreaterThan(0);
     expect(ptBR.webgpu.fallbackNotice.length).toBeGreaterThan(0);
     expect(ptBR.errors["errors.webgpu.integrityMismatch"].length).toBeGreaterThan(0);
+  });
+
+  it("exposes structured stage, name and message in DEV diagnostics", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const err = new LocalInferenceError(
+      "WEBGPU_INFERENCE_FAILED",
+      "no kernel found for Sub",
+      "createSession",
+      "Error",
+    );
+    expect(err.stage).toBe("createSession");
+    expect(err.causeName).toBe("Error");
+
+    logWebGpuDevDiagnostic(err);
+    expect(warnSpy).toHaveBeenCalledWith("[gdet:webgpu] fallback to Nuvem · GPU", {
+      stage: "createSession",
+      code: "WEBGPU_INFERENCE_FAILED",
+      name: "Error",
+      message: "no kernel found for Sub",
+    });
+    warnSpy.mockRestore();
   });
 });

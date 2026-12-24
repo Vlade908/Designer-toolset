@@ -1,6 +1,7 @@
 import type { LocalModelSpec } from "./modelCatalog";
 
-const DEFAULT_INFERENCE_TIMEOUT_MS = 25_000;
+export const DEFAULT_COLD_TIMEOUT_MS = 120_000;
+export const DEFAULT_INFERENCE_TIMEOUT_MS = 60_000;
 
 export type LocalInferenceErrorCode =
   | "WEBGPU_OOM"
@@ -8,14 +9,47 @@ export type LocalInferenceErrorCode =
   | "WEBGPU_TIMEOUT"
   | "WEBGPU_INFERENCE_FAILED";
 
+export type LocalInferenceStage = "createSession" | "run" | "deviceLost";
+
 export class LocalInferenceError extends Error {
   public readonly code: LocalInferenceErrorCode;
+  public readonly stage: LocalInferenceStage;
+  public readonly causeName: string;
 
-  constructor(code: LocalInferenceErrorCode, message: string) {
+  constructor(
+    code: LocalInferenceErrorCode,
+    message: string,
+    stage: LocalInferenceStage = "run",
+    causeName = "Error",
+  ) {
     super(message);
     this.name = "LocalInferenceError";
     this.code = code;
+    this.stage = stage;
+    this.causeName = causeName;
   }
+}
+
+export function logWebGpuDevDiagnostic(
+  err: unknown,
+  fallbackStage: LocalInferenceStage = "run",
+): void {
+  if (!import.meta.env.DEV) return;
+  if (err instanceof LocalInferenceError) {
+    console.warn("[gdet:webgpu] fallback to Nuvem · GPU", {
+      stage: err.stage,
+      code: err.code,
+      name: err.causeName,
+      message: err.message,
+    });
+    return;
+  }
+  console.warn("[gdet:webgpu] fallback to Nuvem · GPU", {
+    stage: fallbackStage,
+    code: "WEBGPU_INFERENCE_FAILED",
+    name: err instanceof Error ? err.name : typeof err,
+    message: err instanceof Error ? err.message : String(err),
+  });
 }
 
 export function float32ToFloat16Bits(val: number): number {
@@ -194,11 +228,22 @@ interface WorkerResponseOk {
 interface WorkerResponseErr {
   ok: false;
   requestId: number;
+  stage?: LocalInferenceStage;
   errorCode: LocalInferenceErrorCode;
+  errorName?: string;
   message: string;
 }
 
-type WorkerResponse = WorkerResponseOk | WorkerResponseErr;
+interface WorkerDeviceLostNotice {
+  ok: false;
+  type: "deviceLost";
+  stage: "deviceLost";
+  errorCode: "WEBGPU_DEVICE_LOST";
+  errorName: string;
+  message: string;
+}
+
+type WorkerResponse = WorkerResponseOk | WorkerResponseErr | WorkerDeviceLostNotice;
 
 export interface LocalRemoveBgOutput {
   maskBlob: Blob;
@@ -212,9 +257,14 @@ export class LocalWebGpuRunner {
   private modelLoadedInWorker = false;
   private nextRequestId = 1;
   private readonly timeoutMs: number;
+  private readonly coldTimeoutMs: number;
 
-  constructor(timeoutMs = DEFAULT_INFERENCE_TIMEOUT_MS) {
+  constructor(
+    timeoutMs = DEFAULT_INFERENCE_TIMEOUT_MS,
+    coldTimeoutMs = DEFAULT_COLD_TIMEOUT_MS,
+  ) {
     this.timeoutMs = timeoutMs;
+    this.coldTimeoutMs = Math.max(timeoutMs, coldTimeoutMs);
   }
 
   private getWorker(): Worker {
@@ -257,31 +307,70 @@ export class LocalWebGpuRunner {
     const requestId = this.nextRequestId++;
 
     const alphaBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const activeTimeoutMs = this.modelLoadedInWorker
+        ? this.timeoutMs
+        : this.coldTimeoutMs;
       const timer = window.setTimeout(() => {
+        const timeoutStage: LocalInferenceStage = this.modelLoadedInWorker
+          ? "run"
+          : "createSession";
         cleanup();
         this.dispose();
-        reject(new LocalInferenceError("WEBGPU_TIMEOUT", "Inferência WebGPU excedeu o tempo limite"));
-      }, this.timeoutMs);
+        reject(
+          new LocalInferenceError(
+            "WEBGPU_TIMEOUT",
+            `Inferência WebGPU excedeu o tempo limite (${activeTimeoutMs}ms)`,
+            timeoutStage,
+            "TimeoutError",
+          ),
+        );
+      }, activeTimeoutMs);
 
       const handleMessage = (event: MessageEvent<WorkerResponse>) => {
         const data = event.data;
-        if (!data || data.requestId !== requestId) return;
+        if (!data) return;
+        if ("type" in data) {
+          cleanup();
+          this.dispose();
+          reject(
+            new LocalInferenceError(
+              data.errorCode,
+              data.message,
+              "deviceLost",
+              data.errorName || "GPUDeviceLostInfo",
+            ),
+          );
+          return;
+        }
+        if (data.requestId !== requestId) return;
         cleanup();
         if (data.ok) {
           this.modelLoadedInWorker = true;
           resolve(data.alphaRgbaBuffer);
         } else {
-          reject(new LocalInferenceError(data.errorCode, data.message));
+          reject(
+            new LocalInferenceError(
+              data.errorCode,
+              data.message,
+              data.stage ?? (this.modelLoadedInWorker ? "run" : "createSession"),
+              data.errorName ?? "Error",
+            ),
+          );
         }
       };
 
       const handleError = (event: ErrorEvent) => {
+        const errorStage: LocalInferenceStage = this.modelLoadedInWorker
+          ? "run"
+          : "createSession";
         cleanup();
         this.dispose();
         reject(
           new LocalInferenceError(
             "WEBGPU_INFERENCE_FAILED",
             event.message || "Erro inesperado no worker WebGPU",
+            errorStage,
+            "WorkerErrorEvent",
           ),
         );
       };
