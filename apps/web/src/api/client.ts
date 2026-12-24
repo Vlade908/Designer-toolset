@@ -3,6 +3,7 @@ import type { NormalizedRoi } from "../document/types";
 export type Operation = "remove_bg" | "upscale" | "inpaint";
 export type JobStatus = "queued" | "started" | "progress" | "completed" | "failed" | "cancelled";
 export type LedgerState = "reserved" | "committed" | "refunded";
+export type TierName = "free" | "pro" | "studio";
 
 export interface ApiErrorBody {
   error: {
@@ -25,9 +26,18 @@ export class ApiError extends Error {
   }
 }
 
+export interface TierLimits {
+  maxUploadBytes: number;
+  maxInputMegapixels: number;
+  maxUpscaleOutputMegapixels: number;
+  maxInpaintMaskCoveragePercent: number;
+  allowedUpscaleFactors: number[];
+  allowedExecutionModes: string[];
+}
+
 export interface EntitlementsResponse {
   subjectType: string;
-  tier: "free" | "pro" | "studio";
+  tier: TierName;
   quota: {
     period: "daily" | "monthly";
     limit: number;
@@ -36,20 +46,79 @@ export interface EntitlementsResponse {
     remaining: number;
     resetAt: string;
   };
-  limits: {
-    maxUploadBytes: number;
-    maxInputMegapixels: number;
-    maxUpscaleOutputMegapixels: number;
-    maxInpaintMaskCoveragePercent: number;
-    allowedUpscaleFactors: number[];
-    allowedExecutionModes: string[];
-  };
+  limits: TierLimits;
   queueLane: "priority" | "standard";
   features: {
     localWebGpuEnabled: boolean;
     batchJobsEnabled: boolean;
     ownershipAttestationRequiredForInpaint: boolean;
+    freeTierPaused: boolean;
   };
+}
+
+export interface PlanSummary {
+  tier: TierName;
+  quotaPeriod: "daily" | "monthly";
+  quotaLimit: number;
+  maxConcurrentJobs: number;
+  queueLane: "priority" | "standard";
+  monthlyPriceCents: number;
+  currency: string;
+  limits: TierLimits;
+  batchJobsEnabled: boolean;
+}
+
+export interface PlansListResponse {
+  provider: string;
+  plans: PlanSummary[];
+}
+
+export interface CreateCheckoutPayload {
+  tier: "pro" | "studio";
+  email?: string;
+  idempotencyKey?: string;
+}
+
+export interface CreateCheckoutResponse {
+  provider: string;
+  sessionId: string;
+  checkoutUrl: string;
+  tier: TierName;
+}
+
+export interface CreatePortalResponse {
+  provider: string;
+  portalUrl: string;
+}
+
+export interface UsageHistoryItem {
+  entryId: string;
+  jobId: string;
+  operation: string;
+  queueLane: "priority" | "standard";
+  state: LedgerState;
+  periodKey: string;
+  refundReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UsageHistoryResponse {
+  items: UsageHistoryItem[];
+  limit: number;
+  offset: number;
+}
+
+export interface CreateSessionPayload {
+  email?: string;
+  displayName?: string;
+}
+
+export interface SessionResponse {
+  subject: string;
+  subjectType: string;
+  tier: TierName;
+  expiresAt: string;
 }
 
 export interface AssetUploadResponse {
@@ -133,6 +202,51 @@ const ACTIVE_JOB_STORAGE_KEY = "gdet:activeJobId";
 const ACTIVE_ASSET_STORAGE_KEY = "gdet:activeAsset";
 const ACTIVE_RESULT_STORAGE_KEY = "gdet:activeResult";
 
+export function generateIdempotencyKey(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+export function formatPlanPrice(
+  monthlyPriceCents: number,
+  currency: string,
+  freeLabel: string,
+  locale = "pt-BR",
+): string {
+  if (!Number.isFinite(monthlyPriceCents) || monthlyPriceCents <= 0) {
+    return freeLabel;
+  }
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: currency || "USD",
+    }).format(monthlyPriceCents / 100);
+  } catch {
+    return `${currency || "USD"} ${(monthlyPriceCents / 100).toFixed(2)}`;
+  }
+}
+
+export function formatUploadLimitMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const mb = Math.round(bytes / (1024 * 1024));
+  return `${mb} MB`;
+}
+
+export function buildUsageHistoryUrl(limit = 20, offset = 0): string {
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit)));
+  const safeOffset = Math.max(0, Math.round(offset));
+  const params = new URLSearchParams({
+    limit: String(safeLimit),
+    offset: String(safeOffset),
+  });
+  return `${API_BASE}/api/v1/usage/history?${params.toString()}`;
+}
+
+export function canManageSubscription(tier: TierName): boolean {
+  return tier !== "free";
+}
+
 export function getAssetUrl(assetId: string): string {
   return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}`;
 }
@@ -172,6 +286,7 @@ export async function uploadMaskBlob(blob: Blob): Promise<AssetUploadResponse> {
   form.append("purpose", "mask");
   const res = await fetch(`${API_BASE}/api/v1/assets/upload`, {
     method: "POST",
+    credentials: "include",
     body: form,
   });
   return parseOrThrow<AssetUploadResponse>(res);
@@ -292,9 +407,70 @@ async function parseOrThrow<T>(response: Response): Promise<T> {
   }
 }
 
+export async function createSession(
+  payload: CreateSessionPayload = {},
+): Promise<SessionResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/auth/session`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseOrThrow<SessionResponse>(res);
+}
+
 export async function fetchEntitlements(): Promise<EntitlementsResponse> {
-  const res = await fetch(`${API_BASE}/api/v1/entitlements/me`);
+  const res = await fetch(`${API_BASE}/api/v1/entitlements/me`, {
+    credentials: "include",
+  });
   return parseOrThrow<EntitlementsResponse>(res);
+}
+
+export async function fetchBillingPlans(): Promise<PlansListResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/billing/plans`, {
+    credentials: "include",
+  });
+  return parseOrThrow<PlansListResponse>(res);
+}
+
+export async function createBillingCheckout(
+  payload: CreateCheckoutPayload,
+): Promise<CreateCheckoutResponse> {
+  const idempotencyKey = payload.idempotencyKey ?? generateIdempotencyKey();
+  const body: { tier: "pro" | "studio"; email?: string } = { tier: payload.tier };
+  if (payload.email) {
+    body.email = payload.email;
+  }
+  const res = await fetch(`${API_BASE}/api/v1/billing/checkout`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+  return parseOrThrow<CreateCheckoutResponse>(res);
+}
+
+export async function createBillingPortal(): Promise<CreatePortalResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/billing/portal`, {
+    method: "POST",
+    credentials: "include",
+  });
+  return parseOrThrow<CreatePortalResponse>(res);
+}
+
+export async function fetchUsageHistory(
+  limit = 20,
+  offset = 0,
+): Promise<UsageHistoryResponse> {
+  const res = await fetch(buildUsageHistoryUrl(limit, offset), {
+    credentials: "include",
+  });
+  return parseOrThrow<UsageHistoryResponse>(res);
 }
 
 export async function uploadAsset(file: File): Promise<AssetUploadResponse> {
@@ -303,6 +479,7 @@ export async function uploadAsset(file: File): Promise<AssetUploadResponse> {
   form.append("purpose", "source");
   const res = await fetch(`${API_BASE}/api/v1/assets/upload`, {
     method: "POST",
+    credentials: "include",
     body: form,
   });
   return parseOrThrow<AssetUploadResponse>(res);
@@ -311,6 +488,7 @@ export async function uploadAsset(file: File): Promise<AssetUploadResponse> {
 export async function deleteAsset(assetId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}`, {
     method: "DELETE",
+    credentials: "include",
   });
   if (!res.ok && res.status !== 404) {
     await parseOrThrow<never>(res);
@@ -318,13 +496,11 @@ export async function deleteAsset(assetId: string): Promise<void> {
 }
 
 export async function createJob(payload: CreateJobPayload): Promise<CreateJobResponse> {
-  const idempotencyKey =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const idempotencyKey = generateIdempotencyKey();
 
   const res = await fetch(`${API_BASE}/api/v1/jobs`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
       "Idempotency-Key": idempotencyKey,
@@ -335,17 +511,24 @@ export async function createJob(payload: CreateJobPayload): Promise<CreateJobRes
 }
 
 export async function getJob(jobId: string): Promise<JobStatusResponse> {
-  const res = await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}`);
+  const res = await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+    credentials: "include",
+  });
   return parseOrThrow<JobStatusResponse>(res);
 }
 
 export async function cancelJob(jobId: string): Promise<JobStatusResponse> {
   const res = await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
     method: "DELETE",
+    credentials: "include",
   });
   return parseOrThrow<JobStatusResponse>(res);
 }
 
+/**
+ * Stream SSE via `fetch` (permite `credentials: "include"` com cookie HttpOnly
+ * e reconexão usando `Last-Event-ID`, contornando a limitação do `EventSource` nativo).
+ */
 export function subscribeJobEvents(
   jobId: string,
   callbacks: {
@@ -370,6 +553,7 @@ export function subscribeJobEvents(
         }
         const res = await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}/events`, {
           headers,
+          credentials: "include",
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
