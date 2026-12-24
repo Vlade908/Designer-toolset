@@ -133,3 +133,9 @@ jobs:
 
       - name: Validate GPU override Docker Compose config
         run: docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml config --quiet
+
+      - name: Validate staging Docker Compose config
+        run: docker compose -f infra/docker-compose.staging.yml config --quiet
+
+      - name: Validate staging GPU override Docker Compose config
+        run: docker compose -f infra/docker-compose.staging.yml -f infra/docker-compose.gpu.yml config --quiet
