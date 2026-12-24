@@ -176,7 +176,7 @@ services:
       PROXY_MAX_EDGE_DESKTOP: ${PROXY_MAX_EDGE_DESKTOP:-2048}
       PROXY_MAX_EDGE_MOBILE: ${PROXY_MAX_EDGE_MOBILE:-1280}
     volumes:
-      - ./config/tiers.local.json:/etc/gdet/tiers.json:ro
+      - ${TIERS_HOST_FILE:-./config/tiers.local.json}:/etc/gdet/tiers.json:ro
     networks:
       - gdet-internal
       - gdet-edge
