@@ -1,0 +1,299 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  detectWebGpuCapability,
+  MIN_WEBGPU_BUFFER_BYTES,
+  resolveExecutionMode,
+} from "./capabilities";
+import {
+  float16BitsToFloat32,
+  float32ToFloat16Bits,
+  logitsToAlphaRgba,
+  normalizeRgbToNchwFloat32,
+} from "./localInference";
+import {
+  clearModelCache,
+  computeSha256Hex,
+  downloadAndCacheModel,
+  formatBytesMb,
+  getCachedModelInfo,
+  type ModelCacheStorage,
+  ModelIntegrityError,
+  readCachedModel,
+  verifyModelSha256,
+} from "./modelCache";
+import { LOCAL_BIREFNET_LITE_MODEL, type LocalModelSpec } from "./modelCatalog";
+import { ptBR } from "../i18n/pt-BR";
+
+function createMemoryStorage(): ModelCacheStorage {
+  const store = new Map<string, Uint8Array>();
+  return {
+    async getInfo(key) {
+      const found = store.get(key);
+      return found ? { cached: true, sizeBytes: found.byteLength } : { cached: false, sizeBytes: 0 };
+    },
+    async read(key) {
+      return store.get(key) ?? null;
+    },
+    async write(key, bytes) {
+      store.set(key, bytes.slice());
+    },
+    async remove(key) {
+      store.delete(key);
+    },
+  };
+}
+
+describe("WebGPU capability detection and fallback routing", () => {
+  it("rejects disabled flag, mobile devices, low memory, missing gpu and adapter failures", async () => {
+    expect(
+      (await detectWebGpuCapability({ flagEnabled: false })).reason,
+    ).toBe("feature_flag_off");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: true,
+          userAgent: "Mozilla/5.0",
+        })
+      ).reason,
+    ).toBe("mobile_device");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)",
+        })
+      ).reason,
+    ).toBe("mobile_device");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 2,
+        })
+      ).reason,
+    ).toBe("low_memory");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 8,
+          gpu: null,
+        })
+      ).reason,
+    ).toBe("no_webgpu");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 8,
+          gpu: { requestAdapter: async () => null },
+        })
+      ).reason,
+    ).toBe("no_adapter");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 8,
+          gpu: {
+            requestAdapter: async () => ({
+              limits: { maxBufferSize: MIN_WEBGPU_BUFFER_BYTES - 1 },
+              requestDevice: async () => ({}),
+            }),
+          },
+        })
+      ).reason,
+    ).toBe("low_buffer_limit");
+
+    expect(
+      (
+        await detectWebGpuCapability({
+          flagEnabled: true,
+          isCoarsePointer: false,
+          userAgent: "Desktop",
+          deviceMemory: 8,
+          gpu: {
+            requestAdapter: async () => ({
+              limits: { maxBufferSize: MIN_WEBGPU_BUFFER_BYTES },
+              requestDevice: async () => {
+                throw new Error("device lost");
+              },
+            }),
+          },
+        })
+      ).reason,
+    ).toBe("device_failed");
+  });
+
+  it("enables WebGPU on capable desktop and destroys probe device", async () => {
+    const destroy = vi.fn();
+    const res = await detectWebGpuCapability({
+      flagEnabled: true,
+      isCoarsePointer: false,
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      deviceMemory: 16,
+      gpu: {
+        requestAdapter: async () => ({
+          limits: { maxBufferSize: MIN_WEBGPU_BUFFER_BYTES * 2 },
+          requestDevice: async () => ({ destroy }),
+        }),
+      },
+    });
+    expect(res.supported).toBe(true);
+    expect(res.reason).toBe("ok");
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves execution mode strictly keeping upscale/inpaint on server", () => {
+    expect(
+      resolveExecutionMode({
+        operation: "remove_bg",
+        preference: "local_webgpu",
+        webgpuSupported: true,
+        webgpuDegraded: false,
+        entitlementAllowed: true,
+      }),
+    ).toBe("local_webgpu");
+
+    expect(
+      resolveExecutionMode({
+        operation: "upscale",
+        preference: "local_webgpu",
+        webgpuSupported: true,
+        webgpuDegraded: false,
+        entitlementAllowed: true,
+      }),
+    ).toBe("server");
+
+    expect(
+      resolveExecutionMode({
+        operation: "inpaint",
+        preference: "local_webgpu",
+        webgpuSupported: true,
+        webgpuDegraded: false,
+        entitlementAllowed: true,
+      }),
+    ).toBe("server");
+
+    expect(
+      resolveExecutionMode({
+        operation: "remove_bg",
+        preference: "local_webgpu",
+        webgpuSupported: true,
+        webgpuDegraded: true,
+        entitlementAllowed: true,
+      }),
+    ).toBe("server");
+
+    expect(
+      resolveExecutionMode({
+        operation: "remove_bg",
+        preference: "local_webgpu",
+        webgpuSupported: true,
+        webgpuDegraded: false,
+        entitlementAllowed: false,
+      }),
+    ).toBe("server");
+  });
+});
+
+describe("Model cache and SHA-256 integrity", () => {
+  it("verifies SHA-256 before writing to storage and rejects tampered payloads", async () => {
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const validHash = await computeSha256Hex(payload);
+    await expect(verifyModelSha256(payload, validHash)).resolves.toBeUndefined();
+
+    const spec: LocalModelSpec = {
+      ...LOCAL_BIREFNET_LITE_MODEL,
+      cacheKey: "test-model.onnx",
+      url: "https://example.test/model.onnx",
+      sizeBytes: payload.byteLength,
+      sha256: validHash,
+    };
+
+    const storage = createMemoryStorage();
+    const tampered = new Uint8Array([9, 9, 9, 9]);
+    const tamperedFetch = vi.fn().mockResolvedValue(new Response(tampered, { status: 200 }));
+
+    await expect(
+      downloadAndCacheModel(spec, { storage, fetchImpl: tamperedFetch }),
+    ).rejects.toBeInstanceOf(ModelIntegrityError);
+    expect((await getCachedModelInfo(spec, storage)).cached).toBe(false);
+
+    const progressEvents: number[] = [];
+    const okFetch = vi.fn().mockResolvedValue(
+      new Response(payload, {
+        status: 200,
+        headers: { "content-length": String(payload.byteLength) },
+      }),
+    );
+
+    const downloaded = await downloadAndCacheModel(spec, {
+      storage,
+      fetchImpl: okFetch,
+      onProgress: (p) => progressEvents.push(p.percent),
+    });
+    expect(downloaded).toEqual(payload);
+    expect(progressEvents.at(-1)).toBe(100);
+    expect((await getCachedModelInfo(spec, storage)).cached).toBe(true);
+    expect(await readCachedModel(spec, storage)).toEqual(payload);
+
+    await clearModelCache(spec, storage);
+    expect((await getCachedModelInfo(spec, storage)).cached).toBe(false);
+    expect(formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)).toBe("109 MB");
+  });
+});
+
+describe("Local inference pure tensor math and catalog", () => {
+  it("normalizes RGB pixels to NCHW float32 and converts FP16 roundtrip", () => {
+    const rgba = new Uint8ClampedArray([255, 0, 128, 255]);
+    const nchw = normalizeRgbToNchwFloat32(rgba, 1);
+    expect(nchw.length).toBe(3);
+    expect(nchw[0]).toBeCloseTo((1 - 0.485) / 0.229, 3);
+    expect(nchw[1]).toBeCloseTo((0 - 0.456) / 0.224, 3);
+
+    const bits = float32ToFloat16Bits(0.5);
+    expect(float16BitsToFloat32(bits)).toBeCloseTo(0.5, 3);
+    const negBits = float32ToFloat16Bits(-1.25);
+    expect(float16BitsToFloat32(negBits)).toBeCloseTo(-1.25, 3);
+  });
+
+  it("maps raw logits and [0, 1] probabilities into alpha RGBA masks", () => {
+    const rawLogits = [-10, 0, 10, 0];
+    const fromLogits = logitsToAlphaRgba(rawLogits, 4);
+    expect(fromLogits[3]).toBeLessThan(5);
+    expect(fromLogits[7]).toBeGreaterThan(120);
+    expect(fromLogits[7]).toBeLessThan(135);
+    expect(fromLogits[11]).toBeGreaterThan(250);
+
+    const probs = [0, 0.5, 1, 0.25];
+    const fromProbs = logitsToAlphaRgba(probs, 4);
+    expect(fromProbs[3]).toBe(0);
+    expect(fromProbs[7]).toBe(128);
+    expect(fromProbs[11]).toBe(255);
+  });
+
+  it("pins permissive MIT BiRefNet-lite catalog and i18n strings", () => {
+    expect(LOCAL_BIREFNET_LITE_MODEL.license).toBe("MIT");
+    expect(LOCAL_BIREFNET_LITE_MODEL.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(ptBR.webgpu.localMode.length).toBeGreaterThan(0);
+    expect(ptBR.webgpu.fallbackNotice.length).toBeGreaterThan(0);
+    expect(ptBR.errors["errors.webgpu.integrityMismatch"].length).toBeGreaterThan(0);
+  });
+});

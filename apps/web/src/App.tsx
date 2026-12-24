@@ -33,6 +33,29 @@ import type { MaskHistoryState } from "./canvas/CanvasEngine";
 import { BillingModal } from "./components/BillingModal";
 import { CanvasStage, type CanvasStageHandle } from "./components/CanvasStage";
 import { errorMessageFromKey, messages } from "./i18n";
+import {
+  detectWebGpuCapability,
+  resolveExecutionMode,
+  type WebGpuCapability,
+} from "./runtime/capabilities";
+import {
+  composeLocalTransparentPng,
+  createLocalProxyPreview,
+  LocalInferenceError,
+  LocalWebGpuRunner,
+} from "./runtime/localInference";
+import {
+  type CachedModelInfo,
+  clearModelCache,
+  downloadAndCacheModel,
+  formatBytesMb,
+  getCachedModelInfo,
+  ModelIntegrityError,
+} from "./runtime/modelCache";
+import {
+  isLocalWebGpuFlagEnabled,
+  LOCAL_BIREFNET_LITE_MODEL,
+} from "./runtime/modelCatalog";
 
 type Theme = "dark" | "light";
 
@@ -52,11 +75,20 @@ function isTerminal(status: JobStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+function isLocalAsset(asset: AssetUploadResponse | null): boolean {
+  return Boolean(asset && asset.assetId.startsWith("local:"));
+}
+
 export function App() {
   const [theme, setTheme] = useState<Theme>("dark");
   const [billingOpen, setBillingOpen] = useState(false);
   const [entitlements, setEntitlements] = useState<EntitlementsResponse | null>(null);
   const [asset, setAsset] = useState<AssetUploadResponse | null>(null);
+  const [localFile, setLocalFile] = useState<File | null>(null);
+  const [localMaskBlob, setLocalMaskBlob] = useState<Blob | null>(null);
+  const [localMaskUrl, setLocalMaskUrl] = useState<string | null>(null);
+  const [localExportBusy, setLocalExportBusy] = useState(false);
+
   const [uploading, setUploading] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -67,6 +99,18 @@ export function App() {
   const [ownershipAttestation, setOwnershipAttestation] = useState(false);
   const [simulateFailure, setSimulateFailure] = useState(false);
 
+  // Fase 4.2: WebGPU local-first (opt-in antes de baixar pesos)
+  const [webgpuCap, setWebgpuCap] = useState<WebGpuCapability | null>(null);
+  const [webgpuDegraded, setWebgpuDegraded] = useState(false);
+  const [executionPref, setExecutionPref] = useState<"local_webgpu" | "server">("server");
+  const [modelCacheInfo, setModelCacheInfo] = useState<CachedModelInfo>({
+    cached: false,
+    sizeBytes: 0,
+  });
+  const [modelDownloading, setModelDownloading] = useState(false);
+  const [modelDownloadPercent, setModelDownloadPercent] = useState(0);
+  const [clearingCache, setClearingCache] = useState(false);
+
   const [job, setJob] = useState<ActiveJobView | null>(null);
   const [activeResult, setActiveResult] = useState<JobResult | null>(null);
   const [maskState, setMaskState] = useState<MaskHistoryState>({
@@ -74,9 +118,29 @@ export function App() {
     canUndo: false,
     canRedo: false,
   });
+
   const stageRef = useRef<CanvasStageHandle | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const runnerRef = useRef<LocalWebGpuRunner | null>(null);
+  const localProxyUrlRef = useRef<string | null>(null);
+  const localMaskUrlRef = useRef<string | null>(null);
+
+  const revokeLocalProxy = useCallback(() => {
+    if (localProxyUrlRef.current) {
+      URL.revokeObjectURL(localProxyUrlRef.current);
+      localProxyUrlRef.current = null;
+    }
+  }, []);
+
+  const revokeLocalMask = useCallback(() => {
+    if (localMaskUrlRef.current) {
+      URL.revokeObjectURL(localMaskUrlRef.current);
+      localMaskUrlRef.current = null;
+    }
+    setLocalMaskUrl(null);
+    setLocalMaskBlob(null);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -90,6 +154,32 @@ export function App() {
       setEntitlements(null);
     }
   }, []);
+
+  const refreshModelCacheInfo = useCallback(async () => {
+    const info = await getCachedModelInfo(LOCAL_BIREFNET_LITE_MODEL);
+    setModelCacheInfo(info);
+    return info;
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const flagEnabled = isLocalWebGpuFlagEnabled();
+    void (async () => {
+      const [cap, cache] = await Promise.all([
+        detectWebGpuCapability({ flagEnabled }),
+        refreshModelCacheInfo(),
+      ]);
+      if (!active) return;
+      setWebgpuCap(cap);
+      // Opt-in estrito: só ativa automaticamente se o modelo já estiver no cache OPFS local.
+      if (cap.supported && cache.cached) {
+        setExecutionPref("local_webgpu");
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [refreshModelCacheInfo]);
 
   const attachSse = useCallback(
     (jobId: string) => {
@@ -207,19 +297,85 @@ export function App() {
     }
     return () => {
       unsubscribeRef.current?.();
+      runnerRef.current?.dispose();
+      revokeLocalProxy();
+      revokeLocalMask();
     };
-  }, [attachSse, refreshEntitlements]);
+  }, [attachSse, refreshEntitlements, revokeLocalProxy, revokeLocalMask]);
+
+  const entitlementAllowsWebGpu = entitlements ? entitlements.features.localWebGpuEnabled : true;
+  const canUseLocalWebGpu = Boolean(
+    webgpuCap?.supported && !webgpuDegraded && entitlementAllowsWebGpu,
+  );
+  const effectiveExecutionMode = resolveExecutionMode({
+    operation,
+    preference: executionPref,
+    webgpuSupported: Boolean(webgpuCap?.supported),
+    webgpuDegraded,
+    entitlementAllowed: entitlementAllowsWebGpu,
+  });
+  const isFreeTierPaused = Boolean(
+    entitlements?.features.freeTierPaused && entitlements.tier === "free",
+  );
+
+  const ensureRemoteAsset = async (): Promise<AssetUploadResponse> => {
+    if (asset && !isLocalAsset(asset)) {
+      return asset;
+    }
+    if (!localFile) {
+      throw new ApiError(400, "MISSING_FILE", "errors.upload.missingFile");
+    }
+    setUploading(true);
+    try {
+      const uploaded = await uploadAsset(localFile);
+      saveActiveAsset(uploaded);
+      revokeLocalProxy();
+      setAsset(uploaded);
+      return uploaded;
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const handleFileSelected = async (file: File | undefined) => {
     if (!file) return;
     setErrorText(null);
     setNotice(null);
+    revokeLocalMask();
+    revokeLocalProxy();
+    saveActiveResult(null);
+    setActiveResult(null);
+    setJob(null);
+    setLocalFile(file);
+
+    // No modo Local · WebGPU, mantém a imagem 100% local (upload lazy apenas se precisar de nuvem).
+    if (effectiveExecutionMode === "local_webgpu") {
+      try {
+        const preview = await createLocalProxyPreview(file, 2048);
+        localProxyUrlRef.current = preview.proxyUrl;
+        saveActiveAsset(null);
+        setAsset({
+          assetId: `local:${crypto.randomUUID()}`,
+          mimeType: file.type || "image/png",
+          width: preview.width,
+          height: preview.height,
+          sha256: "",
+          proxyUrl: preview.proxyUrl,
+          proxyWidth: preview.proxyWidth,
+          proxyHeight: preview.proxyHeight,
+          metadataStripped: false,
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        });
+      } catch {
+        setErrorText(messages.errors.generic);
+      }
+      return;
+    }
+
     setUploading(true);
     try {
       const uploaded = await uploadAsset(file);
       saveActiveAsset(uploaded);
-      saveActiveResult(null);
-      setActiveResult(null);
       setAsset(uploaded);
     } catch (err) {
       setErrorText(
@@ -235,11 +391,16 @@ export function App() {
     setDiscarding(true);
     setErrorText(null);
     try {
-      await deleteAsset(asset.assetId);
+      if (!isLocalAsset(asset)) {
+        await deleteAsset(asset.assetId);
+      }
       unsubscribeRef.current?.();
+      revokeLocalProxy();
+      revokeLocalMask();
       saveActiveAsset(null);
       saveActiveResult(null);
       saveActiveJobId(null);
+      setLocalFile(null);
       setAsset(null);
       setActiveResult(null);
       setJob(null);
@@ -254,57 +415,215 @@ export function App() {
   };
 
   const handleProxyError = useCallback(() => {
+    revokeLocalProxy();
+    revokeLocalMask();
     saveActiveAsset(null);
     saveActiveResult(null);
     setActiveResult(null);
+    setLocalFile(null);
     setAsset(null);
-  }, []);
+  }, [revokeLocalMask, revokeLocalProxy]);
+
+  const handleDownloadLocalModel = async (): Promise<Uint8Array | null> => {
+    setErrorText(null);
+    setNotice(null);
+    setModelDownloading(true);
+    setModelDownloadPercent(0);
+    try {
+      const bytes = await downloadAndCacheModel(LOCAL_BIREFNET_LITE_MODEL, {
+        onProgress: (p) => setModelDownloadPercent(p.percent),
+      });
+      await refreshModelCacheInfo();
+      return bytes;
+    } catch (err) {
+      if (err instanceof ModelIntegrityError) {
+        setErrorText(messages.errors["errors.webgpu.integrityMismatch"]);
+      } else {
+        setErrorText(messages.errors["errors.webgpu.downloadFailed"]);
+      }
+      return null;
+    } finally {
+      setModelDownloading(false);
+    }
+  };
+
+  const handleClearModelCache = async () => {
+    setClearingCache(true);
+    setErrorText(null);
+    try {
+      await clearModelCache(LOCAL_BIREFNET_LITE_MODEL);
+      runnerRef.current?.dispose();
+      await refreshModelCacheInfo();
+      setNotice(messages.webgpu.cacheCleared);
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleLocalCutoutDownload = async () => {
+    if (!localFile || !localMaskBlob) return;
+    setLocalExportBusy(true);
+    setErrorText(null);
+    try {
+      const cutout = await composeLocalTransparentPng(localFile, localMaskBlob);
+      const url = URL.createObjectURL(cutout);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "gdet-cutout.png";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setErrorText(messages.errors.generic);
+    } finally {
+      setLocalExportBusy(false);
+    }
+  };
+
+  const runServerJob = async (remoteAssetOverride?: AssetUploadResponse) => {
+    const remoteAsset = remoteAssetOverride ?? (await ensureRemoteAsset());
+    let maskAssetId: string | undefined;
+    let normalizedRoi: { x: number; y: number; width: number; height: number } | undefined;
+
+    if (operation === "inpaint") {
+      const exported = await stageRef.current?.exportMask();
+      if (!exported) {
+        setErrorText(messages.errors["errors.job.emptyInpaintMask"]);
+        return;
+      }
+      const uploadedMask = await uploadMaskBlob(exported.blob);
+      maskAssetId = uploadedMask.assetId;
+      normalizedRoi = exported.roi;
+    }
+
+    const created = await createJob({
+      operation,
+      executionMode: "server",
+      sourceAssetId: remoteAsset.assetId,
+      maskAssetId,
+      normalizedRoi,
+      params: {
+        scaleFactor: operation === "upscale" ? scaleFactor : undefined,
+        simulateFailure,
+      },
+      ownershipAttestation: operation === "inpaint" ? ownershipAttestation : undefined,
+    });
+    saveActiveJobId(created.jobId);
+    setJob({
+      jobId: created.jobId,
+      status: created.status,
+      stage: created.status,
+      percent: 0,
+      ledgerState: "reserved",
+      result: null,
+      errorKey: null,
+      reconnecting: false,
+      resumed: false,
+    });
+    attachSse(created.jobId);
+    void refreshEntitlements();
+  };
 
   const handleRunJob = async () => {
     if (!asset) return;
     setErrorText(null);
     setNotice(null);
-    try {
-      let maskAssetId: string | undefined;
-      let normalizedRoi: { x: number; y: number; width: number; height: number } | undefined;
 
-      if (operation === "inpaint") {
-        const exported = await stageRef.current?.exportMask();
-        if (!exported) {
-          setErrorText(messages.errors["errors.job.emptyInpaintMask"]);
-          return;
-        }
-        const uploadedMask = await uploadMaskBlob(exported.blob);
-        maskAssetId = uploadedMask.assetId;
-        normalizedRoi = exported.roi;
-      }
-
-      const created = await createJob({
-        operation,
-        executionMode: "auto",
-        sourceAssetId: asset.assetId,
-        maskAssetId,
-        normalizedRoi,
-        params: {
-          scaleFactor: operation === "upscale" ? scaleFactor : undefined,
-          simulateFailure,
-        },
-        ownershipAttestation: operation === "inpaint" ? ownershipAttestation : undefined,
-      });
-      saveActiveJobId(created.jobId);
+    if (effectiveExecutionMode === "local_webgpu" && localFile) {
+      revokeLocalMask();
+      const localJobId = `local-${crypto.randomUUID()}`;
       setJob({
-        jobId: created.jobId,
-        status: created.status,
-        stage: created.status,
-        percent: 0,
-        ledgerState: "reserved",
+        jobId: localJobId,
+        status: "started",
+        stage: modelCacheInfo.cached ? "local_preprocess" : messages.webgpu.stageDownloading,
+        percent: 5,
+        ledgerState: "committed",
         result: null,
         errorKey: null,
         reconnecting: false,
         resumed: false,
       });
-      attachSse(created.jobId);
-      void refreshEntitlements();
+
+      const modelBytes = await handleDownloadLocalModel();
+      if (!modelBytes) {
+        setJob(null);
+        return;
+      }
+
+      if (!runnerRef.current) {
+        runnerRef.current = new LocalWebGpuRunner();
+      }
+      try {
+        const output = await runnerRef.current.runRemoveBg(
+          localFile,
+          LOCAL_BIREFNET_LITE_MODEL,
+          modelBytes,
+          (stage, percent) => {
+            setJob((prev) =>
+              prev ? { ...prev, status: "progress", stage, percent } : prev,
+            );
+          },
+        );
+        localMaskUrlRef.current = output.maskUrl;
+        setLocalMaskBlob(output.maskBlob);
+        setLocalMaskUrl(output.maskUrl);
+
+        const localResult: JobResult = {
+          layerType: "mask",
+          assetId: "local:mask",
+          offset: { x: 0, y: 0 },
+          boundingBox: { width: output.width, height: output.height },
+          provenance: {
+            model: LOCAL_BIREFNET_LITE_MODEL.id,
+            modelVersion: LOCAL_BIREFNET_LITE_MODEL.version,
+            executionMode: "local_webgpu",
+          },
+        };
+        setActiveResult(localResult);
+        saveActiveResult(null);
+        setJob({
+          jobId: localJobId,
+          status: "completed",
+          stage: messages.webgpu.stageLocalDone,
+          percent: 100,
+          ledgerState: "committed",
+          result: localResult,
+          errorKey: null,
+          reconnecting: false,
+          resumed: false,
+        });
+        return;
+      } catch (err) {
+        // Fallback direto para Nuvem · GPU (sem cair para WASM CPU lento).
+        runnerRef.current?.dispose();
+        setWebgpuDegraded(true);
+        setExecutionPref("server");
+
+        if (isFreeTierPaused) {
+          setJob(null);
+          setErrorText(messages.webgpu.fallbackBlockedByPause);
+          return;
+        }
+        setNotice(messages.webgpu.fallbackNotice);
+        try {
+          await runServerJob();
+        } catch (serverErr) {
+          setJob(null);
+          setErrorText(
+            serverErr instanceof ApiError
+              ? errorMessageFromKey(serverErr.messageKey)
+              : err instanceof LocalInferenceError
+                ? messages.errors["errors.webgpu.inferenceFailed"]
+                : messages.errors.network,
+          );
+        }
+        return;
+      }
+    }
+
+    try {
+      await runServerJob();
     } catch (err) {
       setErrorText(
         err instanceof ApiError ? errorMessageFromKey(err.messageKey) : messages.errors.network,
@@ -313,7 +632,7 @@ export function App() {
   };
 
   const handleCancelJob = async () => {
-    if (!job || isTerminal(job.status)) return;
+    if (!job || isTerminal(job.status) || job.jobId.startsWith("local-")) return;
     try {
       const updated = await cancelJob(job.jobId);
       unsubscribeRef.current?.();
@@ -344,24 +663,23 @@ export function App() {
       ? estimateUpscaleOutput(asset.width, asset.height, scaleFactor, maxUpscaleMp)
       : null;
 
-  const isFreeTierPaused = Boolean(
-    entitlements?.features.freeTierPaused && entitlements.tier === "free",
-  );
-
   const canRun =
     Boolean(asset) &&
     !uploading &&
-    !isFreeTierPaused &&
+    !modelDownloading &&
+    (effectiveExecutionMode === "local_webgpu" || !isFreeTierPaused) &&
     (operation !== "inpaint" || (ownershipAttestation && maskState.hasMask)) &&
     (operation !== "upscale" || !upscaleEstimate?.exceedsTier) &&
     (!job || isTerminal(job.status));
 
   const stageResultUrl = activeResult
-    ? activeResult.layerType === "mask" || activeResult.layerType === "patch"
-      ? getAssetUrl(activeResult.assetId)
-      : activeResult.layerType === "raster"
-        ? getAssetProxyUrl(activeResult.assetId, 1600)
-        : null
+    ? activeResult.assetId === "local:mask"
+      ? localMaskUrl
+      : activeResult.layerType === "mask" || activeResult.layerType === "patch"
+        ? getAssetUrl(activeResult.assetId)
+        : activeResult.layerType === "raster"
+          ? getAssetProxyUrl(activeResult.assetId, 1600)
+          : null
     : null;
   const stageResultKind =
     activeResult &&
@@ -381,6 +699,7 @@ export function App() {
           originalHeight: asset.height,
         }
       : null;
+  const isLocalResult = activeResult?.provenance.executionMode === "local_webgpu";
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -404,7 +723,7 @@ export function App() {
           </span>
         </div>
 
-        <div className="flex items-center gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
           {entitlements ? (
             <div className="flex items-center gap-3 font-mono" style={{ color: "var(--text-secondary)" }}>
               <span>
@@ -464,7 +783,10 @@ export function App() {
             color: "var(--status-warn)",
           }}
         >
-          <span>{messages.billing.freeTierPausedBanner}</span>
+          <span>
+            {messages.billing.freeTierPausedBanner}{" "}
+            {canUseLocalWebGpu ? messages.billing.freeTierPausedLocalHint : ""}
+          </span>
           <button
             type="button"
             onClick={() => setBillingOpen(true)}
@@ -539,8 +861,10 @@ export function App() {
                 </span>
               </div>
             )}
-            <p className="mt-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              {messages.upload.privacyNote}
+            <p className="mt-3 text-[11px]" style={{ color: isLocalAsset(asset) ? "var(--status-ok)" : "var(--text-secondary)" }}>
+              {isLocalAsset(asset)
+                ? messages.webgpu.privacyLocalBadge
+                : messages.upload.privacyNote}
             </p>
           </section>
 
@@ -583,6 +907,110 @@ export function App() {
                 );
               })}
             </div>
+
+            {operation === "remove_bg" && canUseLocalWebGpu && (
+              <div
+                className="mt-3 flex flex-col gap-2 rounded border p-2.5 text-[11px]"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--text-secondary)" }}>
+                  {messages.webgpu.sectionTitle}
+                </span>
+                <div
+                  className="grid grid-cols-2 overflow-hidden rounded border"
+                  style={{ borderColor: "var(--border-strong)" }}
+                >
+                  {(["local_webgpu", "server"] as const).map((mode) => {
+                    const active = executionPref === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setExecutionPref(mode)}
+                        className="px-2 py-1.5 text-[11px] font-medium"
+                        style={{
+                          backgroundColor: active ? "var(--accent-bg)" : "var(--bg-surface)",
+                          color: active ? "var(--accent-fg)" : "var(--text-primary)",
+                        }}
+                      >
+                        {mode === "local_webgpu"
+                          ? messages.webgpu.localMode
+                          : messages.webgpu.cloudMode}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {executionPref === "local_webgpu" && (
+                  <div className="flex flex-col gap-1.5">
+                    {modelDownloading ? (
+                      <>
+                        <div className="flex justify-between font-mono">
+                          <span>{messages.webgpu.cacheDownloading}</span>
+                          <span>{modelDownloadPercent}%</span>
+                        </div>
+                        <div
+                          className="h-1.5 w-full overflow-hidden rounded"
+                          style={{ backgroundColor: "var(--bg-surface)" }}
+                        >
+                          <div
+                            className="h-full transition-all"
+                            style={{
+                              width: `${modelDownloadPercent}%`,
+                              backgroundColor: "var(--text-primary)",
+                            }}
+                          />
+                        </div>
+                      </>
+                    ) : modelCacheInfo.cached ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono" style={{ color: "var(--status-ok)" }}>
+                          {messages.webgpu.cacheReady} ({formatBytesMb(modelCacheInfo.sizeBytes)})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={clearingCache}
+                          onClick={() => void handleClearModelCache()}
+                          className="rounded border px-2 py-0.5 text-[10px] disabled:opacity-50"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {clearingCache
+                            ? messages.webgpu.clearingCache
+                            : messages.webgpu.clearCacheButton}
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <p style={{ color: "var(--text-secondary)" }}>
+                          {messages.webgpu.cacheNotDownloaded} (~
+                          {formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)}).{" "}
+                          {messages.webgpu.optInHint}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadLocalModel()}
+                          className="rounded border px-2.5 py-1 text-[11px] font-medium"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            backgroundColor: "var(--bg-surface)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {messages.webgpu.downloadButton} (
+                          {formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)})
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {operation === "upscale" && (
               <div className="mt-3 flex flex-col gap-2 text-xs">
@@ -645,14 +1073,16 @@ export function App() {
               </div>
             )}
 
-            <label className="mt-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              <input
-                type="checkbox"
-                checked={simulateFailure}
-                onChange={(e) => setSimulateFailure(e.target.checked)}
-              />
-              <span>{messages.operations.simulateFailure}</span>
-            </label>
+            {effectiveExecutionMode === "server" && (
+              <label className="mt-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                <input
+                  type="checkbox"
+                  checked={simulateFailure}
+                  onChange={(e) => setSimulateFailure(e.target.checked)}
+                />
+                <span>{messages.operations.simulateFailure}</span>
+              </label>
+            )}
 
             <div className="mt-4 flex flex-col gap-2">
               <button
@@ -667,7 +1097,7 @@ export function App() {
               >
                 {messages.operations.runButton}
               </button>
-              {job && !isTerminal(job.status) && (
+              {job && !isTerminal(job.status) && !job.jobId.startsWith("local-") && (
                 <button
                   type="button"
                   onClick={() => void handleCancelJob()}
@@ -719,7 +1149,11 @@ export function App() {
                 </div>
                 <div className="flex justify-between font-mono text-[11px]">
                   <span style={{ color: "var(--text-secondary)" }}>{messages.job.ledgerLabel}</span>
-                  <span>{messages.job.ledgerStates[job.ledgerState]}</span>
+                  <span>
+                    {job.jobId.startsWith("local-")
+                      ? messages.webgpu.localMode
+                      : messages.job.ledgerStates[job.ledgerState]}
+                  </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded" style={{ backgroundColor: "var(--bg-elevated)" }}>
                   <div
@@ -739,7 +1173,7 @@ export function App() {
                   <div className="mt-1 flex flex-col gap-2 rounded border p-2 font-mono text-[11px]" style={{ borderColor: "var(--border-subtle)" }}>
                     <p>{messages.job.resultSummary}: {job.result.layerType}</p>
                     <p style={{ color: "var(--text-secondary)" }}>
-                      {messages.job.modelLabel}: {job.result.provenance.model}
+                      {messages.job.modelLabel}: {job.result.provenance.model} ({job.result.provenance.executionMode})
                     </p>
                     <p style={{ color: "var(--text-secondary)" }}>
                       {job.result.boundingBox.width}×{job.result.boundingBox.height} @ ({job.result.offset.x}, {job.result.offset.y})
@@ -779,7 +1213,34 @@ export function App() {
                         </a>
                       </div>
                     )}
-                    {asset && job.result.layerType === "mask" && (
+                    {asset && job.result.layerType === "mask" && isLocalResult && localMaskUrl && (
+                      <div className="mt-1 flex flex-col gap-1.5 font-sans">
+                        <button
+                          type="button"
+                          disabled={localExportBusy}
+                          onClick={() => void handleLocalCutoutDownload()}
+                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--accent-bg)",
+                            color: "var(--accent-fg)",
+                          }}
+                        >
+                          {messages.job.downloadCutout}
+                        </button>
+                        <a
+                          href={localMaskUrl}
+                          download="gdet-alpha-mask.png"
+                          className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {messages.job.downloadMask}
+                        </a>
+                      </div>
+                    )}
+                    {asset && job.result.layerType === "mask" && !isLocalResult && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
                         <a
                           href={getTransparentExportUrl(asset.assetId, job.result.assetId)}
