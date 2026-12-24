@@ -26,10 +26,7 @@ services:
       - ../models/weights:/models:ro
     user: "10001:10001"
     read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    # cap_drop ([ALL]) e security_opt ([no-new-privileges:true]) são herdados de infra/docker-compose.yml.
     tmpfs:
       - /tmp:size=128m,noexec,nosuid,nodev
     deploy:
