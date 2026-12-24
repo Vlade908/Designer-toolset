@@ -6,7 +6,7 @@ use chrono::Utc;
 use redis::{AsyncCommands, Client};
 use tokio::sync::{broadcast, RwLock};
 
-use crate::domain::ledger::QuotaLedger;
+use crate::domain::ledger::LedgerStore;
 use crate::domain::models::{
     AssetRecord, JobEvent, JobRecord, JobStatus, LedgerState, QueueMessage,
 };
@@ -278,7 +278,7 @@ pub fn spawn_worker_event_reconciler(
     redis_client: Client,
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     assets: Arc<RwLock<HashMap<String, AssetRecord>>>,
-    ledger: Arc<QuotaLedger>,
+    ledger: Arc<dyn LedgerStore>,
     queue: Arc<dyn JobQueue>,
 ) {
     tokio::spawn(async move {
@@ -335,7 +335,7 @@ pub fn spawn_worker_event_reconciler(
 /// e dispara estorno automático (`refunded`) no ledger.
 pub fn spawn_job_timeout_sweeper(
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
-    ledger: Arc<QuotaLedger>,
+    ledger: Arc<dyn LedgerStore>,
     queue: Arc<dyn JobQueue>,
     timeout_seconds: u64,
 ) {
@@ -344,13 +344,14 @@ pub fn spawn_job_timeout_sweeper(
         loop {
             interval.tick().await;
             let _ = sweep_timed_out_jobs(&jobs, &ledger, &queue, timeout_seconds).await;
+            let _ = ledger.sweep_expired_reservations(Utc::now(), 50).await;
         }
     });
 }
 
 pub async fn sweep_timed_out_jobs(
     jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
-    ledger: &Arc<QuotaLedger>,
+    ledger: &Arc<dyn LedgerStore>,
     queue: &Arc<dyn JobQueue>,
     timeout_seconds: u64,
 ) -> usize {
@@ -404,7 +405,7 @@ pub async fn sweep_timed_out_jobs(
 async fn apply_worker_event(
     jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
     assets: &Arc<RwLock<HashMap<String, AssetRecord>>>,
-    ledger: &Arc<QuotaLedger>,
+    ledger: &Arc<dyn LedgerStore>,
     queue: &Arc<dyn JobQueue>,
     event: &mut JobEvent,
 ) {
@@ -524,6 +525,7 @@ async fn apply_worker_event(
 mod tests {
     use super::*;
     use crate::config::{QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig};
+    use crate::domain::ledger::QuotaLedger;
     use crate::domain::models::Operation;
 
     fn local_tiers() -> TiersConfig {
@@ -544,6 +546,9 @@ mod tests {
                 local_web_gpu_enabled: false,
                 batch_jobs_enabled: false,
                 ownership_attestation_required_for_inpaint: true,
+                monthly_price_cents: 0,
+                currency: "USD".to_owned(),
+                provider_price_ids: HashMap::new(),
             },
         );
         TiersConfig {
@@ -554,12 +559,19 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_sweeper_refunds_stuck_jobs() {
-        let ledger = Arc::new(QuotaLedger::new(local_tiers()));
+        let ledger: Arc<dyn LedgerStore> = Arc::new(QuotaLedger::new(local_tiers()));
         let queue: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
         let jobs = Arc::new(RwLock::new(HashMap::new()));
 
         let res = ledger
-            .reserve("u-timeout", TierName::Free, "idem-t", "job-t")
+            .reserve(
+                "u-timeout",
+                TierName::Free,
+                "idem-t",
+                "job-t",
+                Operation::RemoveBg,
+                Utc::now() + chrono::Duration::minutes(30),
+            )
             .await;
         assert!(res.is_ok());
         if let Ok(out) = res {

@@ -95,7 +95,14 @@ pub async fn create_job(
     headers: HeaderMap,
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
+    if identity.tier == crate::config::TierName::Free && state.config.free_tier_paused {
+        return Err(AppError::unavailable_with_code(
+            "FREE_TIER_PAUSED",
+            "errors.quota.freeTierPaused",
+            "fila gratuita temporariamente pausada para proteção de orçamento",
+        ));
+    }
     let policy = state.config.tiers.policy(identity.tier)?;
 
     let idempotency_key = headers
@@ -203,18 +210,27 @@ pub async fn create_job(
     }
 
     let candidate_job_id = Uuid::now_v7().to_string();
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(state.config.asset_ttl_seconds as i64);
     let reserve = state
         .ledger
-        .reserve(&identity.subject, identity.tier, &idempotency_key, &candidate_job_id)
+        .reserve(
+            &identity.subject,
+            identity.tier,
+            &idempotency_key,
+            &candidate_job_id,
+            req.operation,
+            expires_at,
+        )
         .await?;
 
     if reserve.reused_idempotency {
         let existing_job_id = reserve.entry.job_id.clone();
-        let expires_at = {
+        let reused_expires_at = {
             let guard = state.jobs.read().await;
             guard
                 .get(&existing_job_id)
-                .map_or_else(|| Utc::now() + Duration::seconds(state.config.asset_ttl_seconds as i64), |j| j.expires_at)
+                .map_or(reserve.entry.expires_at, |j| j.expires_at)
         };
         return Ok((
             StatusCode::ACCEPTED,
@@ -225,13 +241,10 @@ pub async fn create_job(
                 effective_execution_mode: ExecutionMode::Server,
                 ledger_entry_id: reserve.entry.id,
                 events_url: format!("/api/v1/jobs/{existing_job_id}/events"),
-                expires_at,
+                expires_at: reused_expires_at,
             }),
         ));
     }
-
-    let now = Utc::now();
-    let expires_at = now + Duration::seconds(state.config.asset_ttl_seconds as i64);
     let job_record = JobRecord {
         job_id: candidate_job_id.clone(),
         owner_subject: identity.subject.clone(),
@@ -322,7 +335,7 @@ pub async fn get_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let job = {
         let guard = state.jobs.read().await;
         guard.get(&job_id).cloned()
@@ -345,7 +358,7 @@ pub async fn cancel_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let (ledger_entry_id, was_terminal) = {
         let guard = state.jobs.read().await;
         let job = guard.get(&job_id).ok_or_else(|| {
@@ -411,7 +424,7 @@ pub async fn job_events_sse(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     {
         let guard = state.jobs.read().await;
         let job = guard.get(&job_id).ok_or_else(|| {
@@ -480,6 +493,9 @@ mod tests {
             local_web_gpu_enabled: false,
             batch_jobs_enabled: false,
             ownership_attestation_required_for_inpaint: true,
+            monthly_price_cents: 0,
+            currency: "USD".to_owned(),
+            provider_price_ids: HashMap::new(),
         }
     }
 
