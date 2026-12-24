@@ -160,6 +160,10 @@ impl TiersConfig {
     }
 }
 
+pub const DEFAULT_SESSION_SIGNING_SECRET: &str = "dev_local_session_secret_change_me";
+pub const DEFAULT_BILLING_WEBHOOK_SECRET: &str = "dev_local_webhook_secret_change_me";
+pub const DEFAULT_S3_DEV_CREDENTIAL: &str = "minioadmin";
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub app_env: String,
@@ -233,7 +237,7 @@ impl AppConfig {
             billing_provider: env_or("BILLING_PROVIDER", "mock"),
             billing_webhook_secret: env_or(
                 "BILLING_WEBHOOK_SECRET",
-                "dev_local_webhook_secret_change_me",
+                DEFAULT_BILLING_WEBHOOK_SECRET,
             ),
             stripe_api_key,
             billing_success_url: env_or(
@@ -246,7 +250,7 @@ impl AppConfig {
             ),
             session_signing_secret: env_or(
                 "SESSION_SIGNING_SECRET",
-                "dev_local_session_secret_change_me",
+                DEFAULT_SESSION_SIGNING_SECRET,
             ),
             session_ttl_seconds: parse_env("SESSION_TTL_SECONDS", 2_592_000_u64)?,
             free_tier_paused: parse_bool_env("FREE_TIER_PAUSED", false)?,
@@ -254,8 +258,8 @@ impl AppConfig {
             s3_endpoint: env_or("S3_ENDPOINT", "http://localhost:9000"),
             s3_bucket: env_or("S3_BUCKET", "gdet-ephemeral"),
             s3_region: env_or("S3_REGION", "us-east-1"),
-            s3_access_key: env_or("S3_ACCESS_KEY", "minioadmin"),
-            s3_secret_key: env_or("S3_SECRET_KEY", "minioadmin"),
+            s3_access_key: env_or("S3_ACCESS_KEY", DEFAULT_S3_DEV_CREDENTIAL),
+            s3_secret_key: env_or("S3_SECRET_KEY", DEFAULT_S3_DEV_CREDENTIAL),
             asset_ttl_seconds: parse_env("ASSET_TTL_SECONDS", 1800_u64)?,
             queue_backend: env_or("QUEUE_BACKEND", "redis"),
             redis_url: env_or("REDIS_URL", "redis://localhost:6379"),
@@ -273,6 +277,65 @@ impl AppConfig {
 
     pub fn uses_postgres(&self) -> bool {
         !self.db_backend.eq_ignore_ascii_case("memory")
+    }
+
+    /// Validação fail-fast no boot para evitar execução insegura ou mal configurada.
+    /// Não registra valores de segredos em mensagens de erro.
+    pub fn validate_for_runtime(&self) -> Result<(), AppError> {
+        if !self.is_local() {
+            if self.session_signing_secret.trim().is_empty()
+                || self.session_signing_secret == DEFAULT_SESSION_SIGNING_SECRET
+            {
+                return Err(AppError::internal(
+                    "SESSION_SIGNING_SECRET obrigatório e diferente do valor padrão fora de APP_ENV=local",
+                ));
+            }
+            if self.billing_webhook_secret.trim().is_empty()
+                || self.billing_webhook_secret == DEFAULT_BILLING_WEBHOOK_SECRET
+            {
+                return Err(AppError::internal(
+                    "BILLING_WEBHOOK_SECRET obrigatório e diferente do valor padrão fora de APP_ENV=local",
+                ));
+            }
+            if !self.storage_backend.eq_ignore_ascii_case("memory") {
+                if self.s3_access_key.trim().is_empty()
+                    || self.s3_access_key == DEFAULT_S3_DEV_CREDENTIAL
+                {
+                    return Err(AppError::internal(
+                        "S3_ACCESS_KEY obrigatório e diferente do valor padrão 'minioadmin' fora de APP_ENV=local",
+                    ));
+                }
+                if self.s3_secret_key.trim().is_empty()
+                    || self.s3_secret_key == DEFAULT_S3_DEV_CREDENTIAL
+                {
+                    return Err(AppError::internal(
+                        "S3_SECRET_KEY obrigatório e diferente do valor padrão 'minioadmin' fora de APP_ENV=local",
+                    ));
+                }
+            }
+        }
+
+        if self.billing_provider.eq_ignore_ascii_case("stripe") {
+            let has_stripe_key = self
+                .stripe_api_key
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty());
+            if !has_stripe_key {
+                return Err(AppError::internal(
+                    "STRIPE_API_KEY obrigatória quando BILLING_PROVIDER=stripe",
+                ));
+            }
+            if self.billing_webhook_secret.trim().is_empty()
+                || self.billing_webhook_secret == DEFAULT_BILLING_WEBHOOK_SECRET
+            {
+                return Err(AppError::internal(
+                    "BILLING_WEBHOOK_SECRET obrigatório e diferente do valor padrão quando BILLING_PROVIDER=stripe",
+                ));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -303,5 +366,117 @@ fn parse_bool_env(key: &str, default: bool) -> Result<bool, AppError> {
             ))),
         },
         _ => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> AppConfig {
+        let tiers = TiersConfig {
+            schema_version: "1.0".to_owned(),
+            tiers: HashMap::new(),
+        };
+        AppConfig {
+            app_env: "local".to_owned(),
+            http_bind: "127.0.0.1:8080".parse().expect("valid SocketAddr"),
+            cors_allowed_origins: vec!["http://localhost:5173".to_owned()],
+            tiers,
+            db_backend: "memory".to_owned(),
+            database_url: "postgres://gdet:pass@127.0.0.1:5432/gdet".to_owned(),
+            db_max_connections: 5,
+            db_auto_migrate: false,
+            billing_provider: "mock".to_owned(),
+            billing_webhook_secret: DEFAULT_BILLING_WEBHOOK_SECRET.to_owned(),
+            stripe_api_key: None,
+            billing_success_url: "http://localhost:5173/?billing=success".to_owned(),
+            billing_cancel_url: "http://localhost:5173/?billing=cancelled".to_owned(),
+            session_signing_secret: DEFAULT_SESSION_SIGNING_SECRET.to_owned(),
+            session_ttl_seconds: 3600,
+            free_tier_paused: false,
+            storage_backend: "s3".to_owned(),
+            s3_endpoint: "http://127.0.0.1:9000".to_owned(),
+            s3_bucket: "gdet-ephemeral".to_owned(),
+            s3_region: "us-east-1".to_owned(),
+            s3_access_key: DEFAULT_S3_DEV_CREDENTIAL.to_owned(),
+            s3_secret_key: DEFAULT_S3_DEV_CREDENTIAL.to_owned(),
+            asset_ttl_seconds: 1800,
+            queue_backend: "memory".to_owned(),
+            redis_url: "redis://127.0.0.1:6379".to_owned(),
+            sse_replay_max_events: 50,
+            job_timeout_seconds: 120,
+            sanitizer_max_concurrency: 2,
+            proxy_max_edge_desktop: 2048,
+            proxy_max_edge_mobile: 1280,
+        }
+    }
+
+    #[test]
+    fn local_mock_allows_default_dev_secrets() {
+        let cfg = base_config();
+        assert!(cfg.validate_for_runtime().is_ok());
+    }
+
+    #[test]
+    fn non_local_rejects_default_session_webhook_and_s3_credentials() {
+        let mut cfg = base_config();
+        cfg.app_env = "staging".to_owned();
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.session_signing_secret = "custom_session_secret_value".to_owned();
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.billing_webhook_secret = "custom_webhook_secret_value".to_owned();
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.s3_access_key = "custom_s3_access".to_owned();
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.s3_secret_key = "custom_s3_secret".to_owned();
+        assert!(cfg.validate_for_runtime().is_ok());
+    }
+
+    #[test]
+    fn non_local_memory_storage_skips_s3_credential_check() {
+        let mut cfg = base_config();
+        cfg.app_env = "staging".to_owned();
+        cfg.storage_backend = "memory".to_owned();
+        cfg.session_signing_secret = "custom_session_secret_value".to_owned();
+        cfg.billing_webhook_secret = "custom_webhook_secret_value".to_owned();
+        assert!(cfg.validate_for_runtime().is_ok());
+    }
+
+    #[test]
+    fn stripe_requires_api_key_and_non_default_webhook_secret_even_in_local() {
+        let mut cfg = base_config();
+        cfg.billing_provider = "stripe".to_owned();
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.stripe_api_key = Some("   ".to_owned());
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.stripe_api_key = Some("test_stripe_api_key_placeholder".to_owned());
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.billing_webhook_secret = "custom_webhook_secret_value".to_owned();
+        assert!(cfg.validate_for_runtime().is_ok());
+
+        cfg.app_env = "staging".to_owned();
+        cfg.session_signing_secret = "custom_session_secret_value".to_owned();
+        cfg.s3_access_key = "custom_s3_access".to_owned();
+        cfg.s3_secret_key = "custom_s3_secret".to_owned();
+        assert!(cfg.validate_for_runtime().is_ok());
+    }
+
+    #[test]
+    fn staging_example_tiers_config_loads_and_defines_stripe_prices() {
+        let path = Path::new("../../infra/config/tiers.staging.example.json");
+        let parsed = TiersConfig::load_from_path(path).expect("tiers.staging.example.json válido");
+        assert!(parsed.policy(TierName::Free).is_ok());
+        let pro = parsed.policy(TierName::Pro).expect("tier pro");
+        let studio = parsed.policy(TierName::Studio).expect("tier studio");
+        assert!(pro.provider_price_ids.get("stripe").is_some_and(|v| !v.is_empty()));
+        assert!(studio.provider_price_ids.get("stripe").is_some_and(|v| !v.is_empty()));
     }
 }

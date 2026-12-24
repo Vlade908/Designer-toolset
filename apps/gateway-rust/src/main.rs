@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Arc::new(AppConfig::from_env()?);
+    config.validate_for_runtime()?;
 
     let (ledger, billing_store, session_store, db_health): (
         Arc<dyn LedgerStore>,

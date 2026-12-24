@@ -45,6 +45,7 @@ pub trait BillingProvider: Send + Sync {
         subject: &str,
         customer_id: Option<&str>,
         return_url: &str,
+        idempotency_key: &str,
     ) -> Result<CreatePortalResponse, AppError>;
 
     fn verify_and_parse_webhook(
@@ -197,6 +198,7 @@ impl BillingProvider for MockBillingProvider {
         _subject: &str,
         customer_id: Option<&str>,
         return_url: &str,
+        _idempotency_key: &str,
     ) -> Result<CreatePortalResponse, AppError> {
         let cid = customer_id.unwrap_or("mock_cus_local");
         let sep = if return_url.contains('?') { "&" } else { "?" };
@@ -302,6 +304,67 @@ impl StripeBillingProvider {
     }
 }
 
+/// Valida e converte resposta de criação de Checkout Session do Stripe.
+fn parse_stripe_checkout_response(
+    body: &Value,
+    tier: TierName,
+) -> Result<CreateCheckoutResponse, AppError> {
+    let session_id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unavailable("resposta Stripe sem sessionId ou checkoutUrl válido"))?
+        .to_owned();
+    let checkout_url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unavailable("resposta Stripe sem sessionId ou checkoutUrl válido"))?
+        .to_owned();
+
+    Ok(CreateCheckoutResponse {
+        provider: "stripe".to_owned(),
+        session_id,
+        checkout_url,
+        tier,
+    })
+}
+
+/// Valida e converte resposta de criação de Billing Portal Session do Stripe.
+fn parse_stripe_portal_response(body: &Value) -> Result<CreatePortalResponse, AppError> {
+    let portal_url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unavailable("resposta Stripe sem portalUrl válido"))?
+        .to_owned();
+
+    Ok(CreatePortalResponse {
+        provider: "stripe".to_owned(),
+        portal_url,
+    })
+}
+
+/// Extrai `subscription` de `invoice.payment_failed`, cobrindo o formato legado
+/// (`data.object.subscription`) e o formato Stripe API 2025-03-31.basil+
+/// (`data.object.parent.subscription_details.subscription`).
+fn extract_invoice_subscription_id(obj: &Value) -> Option<String> {
+    obj.get("subscription")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("parent")
+                .and_then(|p| p.get("subscription_details"))
+                .and_then(|sd| sd.get("subscription"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 #[async_trait]
 impl BillingProvider for StripeBillingProvider {
     fn name(&self) -> &'static str {
@@ -360,23 +423,7 @@ impl BillingProvider for StripeBillingProvider {
             .json()
             .await
             .map_err(|err| AppError::internal(format!("resposta Stripe inválida: {err}")))?;
-        let session_id = body
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let checkout_url = body
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-
-        Ok(CreateCheckoutResponse {
-            provider: "stripe".to_owned(),
-            session_id,
-            checkout_url,
-            tier: input.tier,
-        })
+        parse_stripe_checkout_response(&body, input.tier)
     }
 
     async fn create_portal_session(
@@ -384,6 +431,7 @@ impl BillingProvider for StripeBillingProvider {
         _subject: &str,
         customer_id: Option<&str>,
         return_url: &str,
+        idempotency_key: &str,
     ) -> Result<CreatePortalResponse, AppError> {
         let api_key = self.api_key.as_deref().ok_or_else(|| {
             AppError::unavailable_with_code(
@@ -404,6 +452,7 @@ impl BillingProvider for StripeBillingProvider {
             .http
             .post("https://api.stripe.com/v1/billing_portal/sessions")
             .bearer_auth(api_key)
+            .header("Idempotency-Key", idempotency_key)
             .form(&[("customer", customer), ("return_url", return_url)])
             .send()
             .await
@@ -420,16 +469,7 @@ impl BillingProvider for StripeBillingProvider {
             .json()
             .await
             .map_err(|err| AppError::internal(format!("resposta Stripe inválida: {err}")))?;
-        let portal_url = body
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-
-        Ok(CreatePortalResponse {
-            provider: "stripe".to_owned(),
-            portal_url,
-        })
+        parse_stripe_portal_response(&body)
     }
 
     fn verify_and_parse_webhook(
@@ -560,9 +600,7 @@ impl BillingProvider for StripeBillingProvider {
             ),
             "invoice.payment_failed" => (
                 true,
-                obj.get("subscription")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                extract_invoice_subscription_id(obj),
                 Some(SubscriptionStatus::PastDue),
             ),
             _ => (false, None, None),
@@ -713,6 +751,88 @@ mod tests {
             assert_eq!(ev.provider_subscription_id.as_deref(), Some("sub_abc"));
             assert_eq!(ev.tier, Some(TierName::Pro));
             assert_eq!(ev.status, Some(SubscriptionStatus::Active));
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_and_portal_parsers_reject_empty_urls() {
+        let missing_url = serde_json::json!({ "id": "cs_test_123", "url": "   " });
+        assert!(parse_stripe_checkout_response(&missing_url, TierName::Pro).is_err());
+
+        let missing_id = serde_json::json!({ "id": "", "url": "https://checkout.stripe.com/c/pay/123" });
+        assert!(parse_stripe_checkout_response(&missing_id, TierName::Pro).is_err());
+
+        let valid_checkout = serde_json::json!({
+            "id": "cs_test_123",
+            "url": "https://checkout.stripe.com/c/pay/123"
+        });
+        let checkout = parse_stripe_checkout_response(&valid_checkout, TierName::Pro)
+            .expect("checkout válido");
+        assert_eq!(checkout.session_id, "cs_test_123");
+        assert_eq!(checkout.checkout_url, "https://checkout.stripe.com/c/pay/123");
+
+        let empty_portal = serde_json::json!({ "url": "" });
+        assert!(parse_stripe_portal_response(&empty_portal).is_err());
+        assert!(parse_stripe_portal_response(&serde_json::json!({})).is_err());
+
+        let valid_portal = serde_json::json!({ "url": "https://billing.stripe.com/p/session/123" });
+        let portal = parse_stripe_portal_response(&valid_portal).expect("portal válido");
+        assert_eq!(portal.portal_url, "https://billing.stripe.com/p/session/123");
+    }
+
+    #[test]
+    fn stripe_invoice_payment_failed_supports_legacy_and_parent_subscription_details() {
+        let now = Utc::now();
+        let secret = "custom_webhook_secret_value";
+        let provider = StripeBillingProvider::new(secret.to_owned(), None)
+            .expect("provider criado");
+        let tiers = test_tiers();
+
+        for (event_id, payload) in [
+            (
+                "evt_legacy_inv",
+                serde_json::json!({
+                    "id": "evt_legacy_inv",
+                    "type": "invoice.payment_failed",
+                    "data": { "object": { "subscription": "sub_legacy_1" } }
+                }),
+            ),
+            (
+                "evt_basil_inv",
+                serde_json::json!({
+                    "id": "evt_basil_inv",
+                    "type": "invoice.payment_failed",
+                    "data": {
+                        "object": {
+                            "parent": {
+                                "subscription_details": {
+                                    "subscription": "sub_basil_2"
+                                }
+                            }
+                        }
+                    }
+                }),
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).expect("json válido");
+            let sig = sign_webhook_payload(secret, now.timestamp(), &body).expect("assinatura");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                STRIPE_SIGNATURE_HEADER,
+                HeaderValue::from_str(&sig).expect("header válido"),
+            );
+            let ev = provider
+                .verify_and_parse_webhook(&headers, &body, now, &tiers)
+                .expect("webhook válido");
+            assert!(ev.actionable);
+            assert_eq!(ev.provider_event_id, event_id);
+            assert_eq!(ev.status, Some(SubscriptionStatus::PastDue));
+            let expected_sub = if event_id == "evt_legacy_inv" {
+                "sub_legacy_1"
+            } else {
+                "sub_basil_2"
+            };
+            assert_eq!(ev.provider_subscription_id.as_deref(), Some(expected_sub));
         }
     }
 }
