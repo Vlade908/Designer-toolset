@@ -24,7 +24,7 @@ use tower_http::{
 };
 
 use crate::adapters::{billing::BillingProvider, queue::JobQueue, storage::ObjectStorage};
-use crate::config::{AppConfig, TierName};
+use crate::config::{AppConfig, CookieSameSite, TierName};
 use crate::domain::billing::{BillingStore, SessionStore};
 use crate::domain::ephemeral::EphemeralStateStore;
 use crate::domain::ledger::LedgerStore;
@@ -91,9 +91,12 @@ pub fn build_session_set_cookie(
     config: &AppConfig,
 ) -> Result<HeaderValue, AppError> {
     let signed = sign_session_cookie_value(raw_token, &config.session_signing_secret)?;
-    let secure_attr = if config.is_local() { "" } else { "; Secure" };
+    let same_site = config.cookie_same_site;
+    let requires_secure = !config.is_local() || same_site == CookieSameSite::None;
+    let secure_attr = if requires_secure { "; Secure" } else { "" };
     let value = format!(
-        "{SESSION_COOKIE_NAME}={signed}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{secure_attr}",
+        "{SESSION_COOKIE_NAME}={signed}; HttpOnly; Path=/; SameSite={}; Max-Age={}{secure_attr}",
+        same_site.as_str(),
         config.session_ttl_seconds
     );
     HeaderValue::from_str(&value)
@@ -296,4 +299,83 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    use super::*;
+    use crate::config::{
+        TiersConfig, DEFAULT_BILLING_WEBHOOK_SECRET, DEFAULT_S3_DEV_CREDENTIAL,
+        DEFAULT_SESSION_SIGNING_SECRET,
+    };
+
+    fn test_config(app_env: &str, same_site: CookieSameSite) -> AppConfig {
+        AppConfig {
+            app_env: app_env.to_owned(),
+            http_bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            cors_allowed_origins: vec!["https://example.com".to_owned()],
+            tiers: TiersConfig {
+                schema_version: "1.0".to_owned(),
+                tiers: HashMap::new(),
+            },
+            db_backend: "memory".to_owned(),
+            database_url: String::new(),
+            db_max_connections: 5,
+            db_auto_migrate: false,
+            billing_provider: "mock".to_owned(),
+            billing_webhook_secret: DEFAULT_BILLING_WEBHOOK_SECRET.to_owned(),
+            stripe_api_key: None,
+            billing_success_url: "https://example.com/?billing=success".to_owned(),
+            billing_cancel_url: "https://example.com/?billing=cancelled".to_owned(),
+            session_signing_secret: DEFAULT_SESSION_SIGNING_SECRET.to_owned(),
+            session_ttl_seconds: 3600,
+            cookie_same_site: same_site,
+            free_tier_paused: false,
+            storage_backend: "memory".to_owned(),
+            s3_endpoint: String::new(),
+            s3_bucket: String::new(),
+            s3_region: "us-east-1".to_owned(),
+            s3_access_key: DEFAULT_S3_DEV_CREDENTIAL.to_owned(),
+            s3_secret_key: DEFAULT_S3_DEV_CREDENTIAL.to_owned(),
+            asset_ttl_seconds: 1800,
+            queue_backend: "memory".to_owned(),
+            redis_url: "redis://127.0.0.1:6379".to_owned(),
+            sse_replay_max_events: 50,
+            job_timeout_seconds: 120,
+            sanitizer_max_concurrency: 2,
+            proxy_max_edge_desktop: 2048,
+            proxy_max_edge_mobile: 1280,
+        }
+    }
+
+    fn cookie_header_str(cfg: &AppConfig) -> Option<String> {
+        let hv = build_session_set_cookie("tok_test_placeholder", cfg).ok()?;
+        hv.to_str().ok().map(ToOwned::to_owned)
+    }
+
+    #[test]
+    fn session_cookie_respects_same_site_and_secure_rules() {
+        let local_lax = cookie_header_str(&test_config("local", CookieSameSite::Lax));
+        assert!(local_lax.as_deref().is_some_and(|v| {
+            v.contains("HttpOnly") && v.contains("SameSite=Lax") && !v.contains("; Secure")
+        }));
+
+        let staging_lax = cookie_header_str(&test_config("staging", CookieSameSite::Lax));
+        assert!(staging_lax.as_deref().is_some_and(|v| {
+            v.contains("HttpOnly") && v.contains("SameSite=Lax") && v.contains("; Secure")
+        }));
+
+        let staging_none = cookie_header_str(&test_config("staging", CookieSameSite::None));
+        assert!(staging_none.as_deref().is_some_and(|v| {
+            v.contains("HttpOnly") && v.contains("SameSite=None") && v.contains("; Secure")
+        }));
+
+        let local_none = cookie_header_str(&test_config("local", CookieSameSite::None));
+        assert!(local_none.as_deref().is_some_and(|v| {
+            v.contains("HttpOnly") && v.contains("SameSite=None") && v.contains("; Secure")
+        }));
+    }
 }

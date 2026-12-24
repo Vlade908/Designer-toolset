@@ -19,7 +19,9 @@ use gdet_gateway::adapters::{
     queue::{InMemoryQueue, JobQueue},
     storage::{InMemoryStorage, ObjectStorage},
 };
-use gdet_gateway::config::{AppConfig, QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig};
+use gdet_gateway::config::{
+    AppConfig, CookieSameSite, QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig,
+};
 use gdet_gateway::domain::ephemeral::InMemoryEphemeralStore;
 use gdet_gateway::domain::ledger::LedgerStore;
 use gdet_gateway::domain::models::{LedgerState, Operation};
@@ -139,6 +141,7 @@ fn build_test_state(pg: PgStore, tiers: TiersConfig, webhook_secret: &str) -> Ap
         billing_cancel_url: "http://localhost:5173/?billing=cancelled".to_owned(),
         session_signing_secret: "test_session_signing_secret_32bytes".to_owned(),
         session_ttl_seconds: 86_400,
+        cookie_same_site: CookieSameSite::Lax,
         free_tier_paused: false,
         storage_backend: "memory".to_owned(),
         s3_endpoint: String::new(),

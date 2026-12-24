@@ -164,6 +164,31 @@ pub const DEFAULT_SESSION_SIGNING_SECRET: &str = "dev_local_session_secret_chang
 pub const DEFAULT_BILLING_WEBHOOK_SECRET: &str = "dev_local_webhook_secret_change_me";
 pub const DEFAULT_S3_DEV_CREDENTIAL: &str = "minioadmin";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSameSite {
+    Lax,
+    None,
+}
+
+impl CookieSameSite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lax" => Ok(Self::Lax),
+            "none" => Ok(Self::None),
+            _ => Err(AppError::internal(
+                "COOKIE_SAME_SITE inválido (valores aceitos: Lax, None)",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub app_env: String,
@@ -181,6 +206,7 @@ pub struct AppConfig {
     pub billing_cancel_url: String,
     pub session_signing_secret: String,
     pub session_ttl_seconds: u64,
+    pub cookie_same_site: CookieSameSite,
     pub free_tier_paused: bool,
     pub storage_backend: String,
     pub s3_endpoint: String,
@@ -253,6 +279,7 @@ impl AppConfig {
                 DEFAULT_SESSION_SIGNING_SECRET,
             ),
             session_ttl_seconds: parse_env("SESSION_TTL_SECONDS", 2_592_000_u64)?,
+            cookie_same_site: CookieSameSite::parse(&env_or("COOKIE_SAME_SITE", "Lax"))?,
             free_tier_paused: parse_bool_env("FREE_TIER_PAUSED", false)?,
             storage_backend: env_or("STORAGE_BACKEND", "s3"),
             s3_endpoint: env_or("S3_ENDPOINT", "http://localhost:9000"),
@@ -394,6 +421,7 @@ mod tests {
             billing_cancel_url: "http://localhost:5173/?billing=cancelled".to_owned(),
             session_signing_secret: DEFAULT_SESSION_SIGNING_SECRET.to_owned(),
             session_ttl_seconds: 3600,
+            cookie_same_site: CookieSameSite::Lax,
             free_tier_paused: false,
             storage_backend: "s3".to_owned(),
             s3_endpoint: "http://127.0.0.1:9000".to_owned(),
@@ -478,5 +506,19 @@ mod tests {
         let studio = parsed.policy(TierName::Studio).expect("tier studio");
         assert!(pro.provider_price_ids.get("stripe").is_some_and(|v| !v.is_empty()));
         assert!(studio.provider_price_ids.get("stripe").is_some_and(|v| !v.is_empty()));
+    }
+
+    #[test]
+    fn cookie_same_site_parses_lax_none_and_rejects_invalid() {
+        assert_eq!(CookieSameSite::parse("Lax").ok(), Some(CookieSameSite::Lax));
+        assert_eq!(CookieSameSite::parse("lax").ok(), Some(CookieSameSite::Lax));
+        assert_eq!(CookieSameSite::parse("None").ok(), Some(CookieSameSite::None));
+        assert_eq!(CookieSameSite::parse("none").ok(), Some(CookieSameSite::None));
+        assert_eq!(
+            CookieSameSite::parse(" NONE ").ok(),
+            Some(CookieSameSite::None)
+        );
+        assert!(CookieSameSite::parse("Strict").is_err());
+        assert!(CookieSameSite::parse("invalid").is_err());
     }
 }
