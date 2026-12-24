@@ -3,16 +3,25 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::stream::{self, BoxStream, StreamExt};
 use redis::{AsyncCommands, Client};
 use tokio::sync::{broadcast, RwLock};
+use tokio_stream::wrappers::BroadcastStream;
+use uuid::Uuid;
 
+use crate::domain::ephemeral::{EphemeralStateStore, JobTransition};
 use crate::domain::ledger::LedgerStore;
 use crate::domain::models::{
-    AssetRecord, JobEvent, JobRecord, JobStatus, LedgerState, QueueMessage,
+    AssetRecord, JobEvent, JobStatus, LedgerState, QueueMessage,
 };
 use crate::error::AppError;
 
 pub const JOB_STATUS_EVENTS_STREAM: &str = "job:status_events";
+pub const GATEWAY_CONSUMER_GROUP: &str = "gdet-gateways";
+
+fn is_terminal_event_name(name: &str) -> bool {
+    matches!(name, "job.completed" | "job.failed" | "job.cancelled")
+}
 
 #[derive(Debug, Clone)]
 pub struct StoredSseEvent {
@@ -30,6 +39,11 @@ pub trait JobQueue: Send + Sync {
         last_event_id: Option<&str>,
     ) -> Result<Vec<StoredSseEvent>, AppError>;
     async fn subscribe(&self, job_id: &str) -> broadcast::Receiver<StoredSseEvent>;
+    async fn event_stream(
+        &self,
+        job_id: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, StoredSseEvent>, AppError>;
     async fn mark_cancelled(&self, job_id: &str, ttl_seconds: u64) -> Result<(), AppError>;
     async fn health_check(&self) -> Result<(), AppError>;
 }
@@ -179,6 +193,110 @@ impl JobQueue for RedisStreamQueue {
         self.hub.subscribe(job_id).await
     }
 
+    async fn event_stream(
+        &self,
+        job_id: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, StoredSseEvent>, AppError> {
+        let replay = self.events_since(job_id, last_event_id).await?;
+        let replay_terminal = replay
+            .iter()
+            .any(|ev| is_terminal_event_name(&ev.event.event));
+        let cursor = replay
+            .last()
+            .map(|ev| ev.id.clone())
+            .or_else(|| last_event_id.map(ToOwned::to_owned))
+            .unwrap_or_else(|| "0-0".to_owned());
+
+        let replay_stream = stream::iter(replay);
+        if replay_terminal {
+            return Ok(replay_stream.boxed());
+        }
+
+        // Tail direto no Redis Stream `job:events:{job_id}`: garante entrega SSE
+        // entre réplicas diferentes do gateway sem depender apenas de broadcast local.
+        struct TailState {
+            client: Client,
+            key: String,
+            last_id: String,
+            conn: Option<redis::aio::MultiplexedConnection>,
+            pending: std::collections::VecDeque<StoredSseEvent>,
+            finished: bool,
+        }
+
+        let state = TailState {
+            client: self.client.clone(),
+            key: Self::event_stream_key(job_id),
+            last_id: cursor,
+            conn: None,
+            pending: std::collections::VecDeque::new(),
+            finished: false,
+        };
+
+        let live_stream = stream::unfold(state, |mut st| async move {
+            loop {
+                if let Some(next) = st.pending.pop_front() {
+                    if is_terminal_event_name(&next.event.event) {
+                        st.finished = true;
+                    }
+                    return Some((next, st));
+                }
+                if st.finished {
+                    return None;
+                }
+
+                if st.conn.is_none() {
+                    match st.client.get_multiplexed_async_connection().await {
+                        Ok(c) => st.conn = Some(c),
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    }
+                }
+
+                let read_res: Result<
+                    Vec<(String, Vec<(String, HashMap<String, String>)>)>,
+                    redis::RedisError,
+                > = if let Some(conn) = st.conn.as_mut() {
+                    redis::cmd("XREAD")
+                        .arg("COUNT")
+                        .arg(16)
+                        .arg("BLOCK")
+                        .arg(2000)
+                        .arg("STREAMS")
+                        .arg(&st.key)
+                        .arg(&st.last_id)
+                        .query_async(conn)
+                        .await
+                } else {
+                    continue;
+                };
+
+                match read_res {
+                    Ok(streams) => {
+                        for (_name, entries) in streams {
+                            for (id, fields) in entries {
+                                st.last_id = id.clone();
+                                if let Some(payload) = fields.get("payload") {
+                                    if let Ok(event) = serde_json::from_str::<JobEvent>(payload) {
+                                        st.pending.push_back(StoredSseEvent { id, event });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        st.conn = None;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(replay_stream.chain(live_stream).boxed())
+    }
+
     async fn mark_cancelled(&self, job_id: &str, ttl_seconds: u64) -> Result<(), AppError> {
         let mut conn = self
             .client
@@ -262,6 +380,24 @@ impl JobQueue for InMemoryQueue {
         self.hub.subscribe(job_id).await
     }
 
+    async fn event_stream(
+        &self,
+        job_id: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, StoredSseEvent>, AppError> {
+        let rx = self.hub.subscribe(job_id).await;
+        let replay = self.events_since(job_id, last_event_id).await?;
+        let replay_terminal = replay
+            .iter()
+            .any(|ev| is_terminal_event_name(&ev.event.event));
+        let replay_stream = stream::iter(replay);
+        if replay_terminal {
+            return Ok(replay_stream.boxed());
+        }
+        let live_stream = BroadcastStream::new(rx).filter_map(|msg| async move { msg.ok() });
+        Ok(replay_stream.chain(live_stream).boxed())
+    }
+
     async fn mark_cancelled(&self, _job_id: &str, _ttl_seconds: u64) -> Result<(), AppError> {
         Ok(())
     }
@@ -271,18 +407,19 @@ impl JobQueue for InMemoryQueue {
     }
 }
 
-/// Consome eventos publicados pelo worker Python no stream `job:status_events`,
-/// reconcilia atomicamente o ledger (`committed` / `refunded`), registra assets
-/// gerados em `assets` (anti-IDOR) e retransmite via SSE.
+/// Consome eventos publicados pelo worker Python no stream `job:status_events`
+/// usando consumer group (`gdet-gateways`), reconcilia atomicamente o ledger
+/// (`committed` / `refunded`), registra assets gerados no Redis (anti-IDOR)
+/// e retransmite via SSE para todas as réplicas.
 pub fn spawn_worker_event_reconciler(
     redis_client: Client,
-    jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
-    assets: Arc<RwLock<HashMap<String, AssetRecord>>>,
+    ephemeral: Arc<dyn EphemeralStateStore>,
     ledger: Arc<dyn LedgerStore>,
     queue: Arc<dyn JobQueue>,
 ) {
+    let consumer_name = format!("gw-{}", Uuid::now_v7());
     tokio::spawn(async move {
-        let mut last_id = "$".to_owned();
+        let mut group_ready = false;
         loop {
             let conn_res = redis_client.get_multiplexed_async_connection().await;
             let mut conn = match conn_res {
@@ -294,17 +431,40 @@ pub fn spawn_worker_event_reconciler(
                 }
             };
 
+            if !group_ready {
+                let grp_res: Result<String, redis::RedisError> = redis::cmd("XGROUP")
+                    .arg("CREATE")
+                    .arg(JOB_STATUS_EVENTS_STREAM)
+                    .arg(GATEWAY_CONSUMER_GROUP)
+                    .arg("$")
+                    .arg("MKSTREAM")
+                    .query_async(&mut conn)
+                    .await;
+                match grp_res {
+                    Ok(_) => group_ready = true,
+                    Err(err) if err.to_string().contains("BUSYGROUP") => group_ready = true,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "falha ao criar consumer group de eventos");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
+            }
+
             let read_res: Result<
                 Vec<(String, Vec<(String, HashMap<String, String>)>)>,
                 redis::RedisError,
-            > = redis::cmd("XREAD")
+            > = redis::cmd("XREADGROUP")
+                .arg("GROUP")
+                .arg(GATEWAY_CONSUMER_GROUP)
+                .arg(&consumer_name)
                 .arg("COUNT")
                 .arg(32)
                 .arg("BLOCK")
                 .arg(2000)
                 .arg("STREAMS")
                 .arg(JOB_STATUS_EVENTS_STREAM)
-                .arg(&last_id)
+                .arg(">")
                 .query_async(&mut conn)
                 .await;
 
@@ -312,17 +472,25 @@ pub fn spawn_worker_event_reconciler(
                 Ok(streams) => {
                     for (_stream_name, entries) in streams {
                         for (entry_id, fields) in entries {
-                            last_id = entry_id;
                             if let Some(raw) = fields.get("payload") {
                                 if let Ok(mut event) = serde_json::from_str::<JobEvent>(raw) {
-                                    apply_worker_event(&jobs, &assets, &ledger, &queue, &mut event)
+                                    apply_worker_event(&ephemeral, &ledger, &queue, &mut event)
                                         .await;
                                 }
                             }
+                            let _: Result<i64, redis::RedisError> = redis::cmd("XACK")
+                                .arg(JOB_STATUS_EVENTS_STREAM)
+                                .arg(GATEWAY_CONSUMER_GROUP)
+                                .arg(&entry_id)
+                                .query_async(&mut conn)
+                                .await;
                         }
                     }
                 }
                 Err(err) => {
+                    if err.to_string().contains("NOGROUP") {
+                        group_ready = false;
+                    }
                     tracing::warn!(error = %err, "erro ao ler stream de eventos do worker");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -334,7 +502,7 @@ pub fn spawn_worker_event_reconciler(
 /// Sweeper periódico que detecta jobs não-terminais além de `timeout_seconds`
 /// e dispara estorno automático (`refunded`) no ledger.
 pub fn spawn_job_timeout_sweeper(
-    jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+    ephemeral: Arc<dyn EphemeralStateStore>,
     ledger: Arc<dyn LedgerStore>,
     queue: Arc<dyn JobQueue>,
     timeout_seconds: u64,
@@ -343,52 +511,58 @@ pub fn spawn_job_timeout_sweeper(
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             interval.tick().await;
-            let _ = sweep_timed_out_jobs(&jobs, &ledger, &queue, timeout_seconds).await;
+            let _ = sweep_timed_out_jobs(&ephemeral, &ledger, &queue, timeout_seconds).await;
             let _ = ledger.sweep_expired_reservations(Utc::now(), 50).await;
         }
     });
 }
 
 pub async fn sweep_timed_out_jobs(
-    jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
+    ephemeral: &Arc<dyn EphemeralStateStore>,
     ledger: &Arc<dyn LedgerStore>,
     queue: &Arc<dyn JobQueue>,
     timeout_seconds: u64,
 ) -> usize {
     let now = Utc::now();
-    let deadline = chrono::Duration::seconds(timeout_seconds as i64);
-    let timed_out: Vec<(String, String)> = {
-        let guard = jobs.read().await;
-        guard
-            .values()
-            .filter(|job| !job.status.is_terminal() && now - job.updated_at > deadline)
-            .map(|job| (job.job_id.clone(), job.ledger_entry_id.clone()))
-            .collect()
-    };
+    let cutoff = now - chrono::Duration::seconds(timeout_seconds as i64);
+    let timed_out = ephemeral
+        .list_stale_active_jobs(cutoff, 100)
+        .await
+        .unwrap_or_default();
 
     let mut refunded_count = 0_usize;
-    for (job_id, entry_id) in timed_out {
+    for job in timed_out {
+        let won = ephemeral
+            .update_job_if_non_terminal(
+                &job.job_id,
+                JobTransition {
+                    status: JobStatus::Failed,
+                    stage: "timeout".to_owned(),
+                    percent: None,
+                    ledger_state: LedgerState::Refunded,
+                    error_code: Some("WORKER_TIMEOUT".to_owned()),
+                    result: None,
+                    updated_at: now,
+                },
+            )
+            .await
+            .ok()
+            .flatten();
+
+        if won.is_none() {
+            continue;
+        }
+
         let state = ledger
-            .refund(&entry_id, "worker_timeout")
+            .refund(&job.ledger_entry_id, "worker_timeout")
             .await
             .unwrap_or(LedgerState::Refunded);
-        {
-            let mut guard = jobs.write().await;
-            if let Some(job) = guard.get_mut(&job_id) {
-                if !job.status.is_terminal() {
-                    job.status = JobStatus::Failed;
-                    job.stage = "timeout".to_owned();
-                    job.ledger_state = state;
-                    job.error_code = Some("WORKER_TIMEOUT".to_owned());
-                    job.updated_at = now;
-                    refunded_count += 1;
-                }
-            }
-        }
-        let _ = queue.mark_cancelled(&job_id, 300).await;
+        refunded_count += 1;
+
+        let _ = queue.mark_cancelled(&job.job_id, 300).await;
         let _ = queue
             .publish_event(&JobEvent {
-                job_id,
+                job_id: job.job_id,
                 event: "job.failed".to_owned(),
                 stage: "timeout".to_owned(),
                 percent: 0,
@@ -402,28 +576,16 @@ pub async fn sweep_timed_out_jobs(
     refunded_count
 }
 
-async fn apply_worker_event(
-    jobs: &Arc<RwLock<HashMap<String, JobRecord>>>,
-    assets: &Arc<RwLock<HashMap<String, AssetRecord>>>,
+pub async fn apply_worker_event(
+    ephemeral: &Arc<dyn EphemeralStateStore>,
     ledger: &Arc<dyn LedgerStore>,
     queue: &Arc<dyn JobQueue>,
     event: &mut JobEvent,
 ) {
-    let maybe_job = {
-        let guard = jobs.read().await;
-        guard.get(&event.job_id).map(|j| {
-            (
-                j.ledger_entry_id.clone(),
-                j.status,
-                j.owner_subject.clone(),
-                j.expires_at,
-            )
-        })
-    };
-    let Some((entry_id, current_status, owner_subject, expires_at)) = maybe_job else {
+    let Ok(Some(current_job)) = ephemeral.get_job(&event.job_id).await else {
         return;
     };
-    if current_status.is_terminal() {
+    if current_job.status.is_terminal() {
         return;
     }
 
@@ -457,24 +619,23 @@ async fn apply_worker_event(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0) as u32;
 
-                    assets.write().await.insert(
-                        asset_id.to_owned(),
-                        AssetRecord {
+                    let _ = ephemeral
+                        .put_asset(AssetRecord {
                             id: asset_id.to_owned(),
-                            owner_subject,
+                            owner_subject: current_job.owner_subject.clone(),
                             object_key: object_key.to_owned(),
                             proxy_asset_id: None,
                             mime_type,
                             width,
                             height,
                             sha256,
-                            expires_at,
-                        },
-                    );
+                            expires_at: current_job.expires_at,
+                        })
+                        .await;
                 }
             }
             let state = ledger
-                .commit(&entry_id)
+                .commit(&current_job.ledger_entry_id)
                 .await
                 .unwrap_or(LedgerState::Committed);
             (JobStatus::Completed, state)
@@ -482,14 +643,14 @@ async fn apply_worker_event(
         "job.failed" => {
             let reason = event.error_code.as_deref().unwrap_or("worker_failed");
             let state = ledger
-                .refund(&entry_id, reason)
+                .refund(&current_job.ledger_entry_id, reason)
                 .await
                 .unwrap_or(LedgerState::Refunded);
             (JobStatus::Failed, state)
         }
         "job.cancelled" => {
             let state = ledger
-                .refund(&entry_id, "job_cancelled")
+                .refund(&current_job.ledger_entry_id, "job_cancelled")
                 .await
                 .unwrap_or(LedgerState::Refunded);
             (JobStatus::Cancelled, state)
@@ -501,32 +662,35 @@ async fn apply_worker_event(
     event.ledger_state = Some(new_ledger_state);
     event.timestamp = now;
 
-    {
-        let mut guard = jobs.write().await;
-        if let Some(job) = guard.get_mut(&event.job_id) {
-            job.status = new_status;
-            job.stage = event.stage.clone();
-            job.percent = event.percent;
-            job.ledger_state = new_ledger_state;
-            job.updated_at = now;
-            if let Some(err) = &event.error_code {
-                job.error_code = Some(err.clone());
-            }
-            if let Some(res) = &event.result {
-                job.result = Some(res.clone());
-            }
-        }
-    }
+    let updated = ephemeral
+        .update_job_if_non_terminal(
+            &event.job_id,
+            JobTransition {
+                status: new_status,
+                stage: event.stage.clone(),
+                percent: Some(event.percent),
+                ledger_state: new_ledger_state,
+                error_code: event.error_code.clone(),
+                result: event.result.clone(),
+                updated_at: now,
+            },
+        )
+        .await
+        .ok()
+        .flatten();
 
-    let _ = queue.publish_event(event).await;
+    if updated.is_some() {
+        let _ = queue.publish_event(event).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig};
+    use crate::domain::ephemeral::InMemoryEphemeralStore;
     use crate::domain::ledger::QuotaLedger;
-    use crate::domain::models::Operation;
+    use crate::domain::models::{JobRecord, Operation};
 
     fn local_tiers() -> TiersConfig {
         let mut tiers = HashMap::new();
@@ -561,7 +725,7 @@ mod tests {
     async fn timeout_sweeper_refunds_stuck_jobs() {
         let ledger: Arc<dyn LedgerStore> = Arc::new(QuotaLedger::new(local_tiers()));
         let queue: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
-        let jobs = Arc::new(RwLock::new(HashMap::new()));
+        let ephemeral: Arc<dyn EphemeralStateStore> = Arc::new(InMemoryEphemeralStore::default());
 
         let res = ledger
             .reserve(
@@ -576,9 +740,8 @@ mod tests {
         assert!(res.is_ok());
         if let Ok(out) = res {
             let old_time = Utc::now() - chrono::Duration::seconds(300);
-            jobs.write().await.insert(
-                "job-t".to_owned(),
-                JobRecord {
+            let _ = ephemeral
+                .put_job(JobRecord {
                     job_id: "job-t".to_owned(),
                     owner_subject: "u-timeout".to_owned(),
                     operation: Operation::RemoveBg,
@@ -593,11 +756,11 @@ mod tests {
                     created_at: old_time,
                     updated_at: old_time,
                     expires_at: Utc::now() + chrono::Duration::minutes(30),
-                },
-            );
+                })
+                .await;
         }
 
-        let refunded = sweep_timed_out_jobs(&jobs, &ledger, &queue, 120).await;
+        let refunded = sweep_timed_out_jobs(&ephemeral, &ledger, &queue, 120).await;
         assert_eq!(refunded, 1);
 
         let snap = ledger.snapshot("u-timeout", TierName::Free).await;
@@ -606,5 +769,86 @@ mod tests {
             assert_eq!(s.reserved, 0);
             assert_eq!(s.remaining, 5);
         }
+    }
+
+    #[tokio::test]
+    async fn apply_worker_event_registers_asset_and_blocks_duplicate_terminal() {
+        let ledger: Arc<dyn LedgerStore> = Arc::new(QuotaLedger::new(local_tiers()));
+        let queue: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
+        let ephemeral: Arc<dyn EphemeralStateStore> = Arc::new(InMemoryEphemeralStore::default());
+
+        let now = Utc::now();
+        let res = ledger
+            .reserve(
+                "u-complete",
+                TierName::Free,
+                "idem-c",
+                "job-c",
+                Operation::RemoveBg,
+                now + chrono::Duration::minutes(30),
+            )
+            .await;
+        assert!(res.is_ok());
+        let Ok(out) = res else { return };
+
+        let _ = ephemeral
+            .put_job(JobRecord {
+                job_id: "job-c".to_owned(),
+                owner_subject: "u-complete".to_owned(),
+                operation: Operation::RemoveBg,
+                status: JobStatus::Started,
+                stage: "birefnet".to_owned(),
+                percent: 50,
+                queue_lane: QueueLane::Standard,
+                ledger_entry_id: out.entry.id,
+                ledger_state: LedgerState::Reserved,
+                error_code: None,
+                result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: now + chrono::Duration::minutes(30),
+            })
+            .await;
+
+        let mut completed = JobEvent {
+            job_id: "job-c".to_owned(),
+            event: "job.completed".to_owned(),
+            stage: "completed".to_owned(),
+            percent: 100,
+            ledger_state: None,
+            error_code: None,
+            result: Some(serde_json::json!({
+                "assetId": "out-mask-1",
+                "objectKey": "assets/test/out-mask-1.png",
+                "mimeType": "image/png",
+                "sha256": "b".repeat(64),
+                "boundingBox": { "width": 512, "height": 512 }
+            })),
+            timestamp: now,
+        };
+        apply_worker_event(&ephemeral, &ledger, &queue, &mut completed).await;
+
+        let saved_asset = ephemeral.get_asset("out-mask-1").await.ok().flatten();
+        assert!(saved_asset.is_some());
+        if let Some(ast) = saved_asset {
+            assert_eq!(ast.owner_subject, "u-complete");
+            assert_eq!(ast.width, 512);
+        }
+
+        let mut dup_fail = JobEvent {
+            job_id: "job-c".to_owned(),
+            event: "job.failed".to_owned(),
+            stage: "failed".to_owned(),
+            percent: 0,
+            ledger_state: None,
+            error_code: Some("LATE_FAIL".to_owned()),
+            result: None,
+            timestamp: now,
+        };
+        apply_worker_event(&ephemeral, &ledger, &queue, &mut dup_fail).await;
+
+        let events = queue.events_since("job-c", None).await.unwrap_or_default();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.event, "job.completed");
     }
 }

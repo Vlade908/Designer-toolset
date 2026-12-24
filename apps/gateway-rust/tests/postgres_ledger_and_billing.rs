@@ -9,7 +9,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -20,6 +20,7 @@ use gdet_gateway::adapters::{
     storage::{InMemoryStorage, ObjectStorage},
 };
 use gdet_gateway::config::{AppConfig, QueueLane, QuotaPeriod, TierName, TierPolicy, TiersConfig};
+use gdet_gateway::domain::ephemeral::InMemoryEphemeralStore;
 use gdet_gateway::domain::ledger::LedgerStore;
 use gdet_gateway::domain::models::{LedgerState, Operation};
 use gdet_gateway::http::{build_router, AppState};
@@ -170,8 +171,7 @@ fn build_test_state(pg: PgStore, tiers: TiersConfig, webhook_secret: &str) -> Ap
         db_health: Some(pg),
         storage,
         queue,
-        assets: Arc::new(RwLock::new(HashMap::new())),
-        jobs: Arc::new(RwLock::new(HashMap::new())),
+        ephemeral: Arc::new(InMemoryEphemeralStore::default()),
         sanitizer_semaphore: Arc::new(Semaphore::new(2)),
     }
 }

@@ -130,11 +130,8 @@ pub async fn upload_asset(
         expires_at,
     };
 
-    {
-        let mut guard = state.assets.write().await;
-        guard.insert(asset_id.clone(), original_record);
-        guard.insert(proxy_asset_id.clone(), proxy_record);
-    }
+    state.ephemeral.put_asset(original_record).await?;
+    state.ephemeral.put_asset(proxy_record).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -165,13 +162,13 @@ pub async fn get_asset(
     Query(query): Query<AssetDownloadQuery>,
 ) -> Result<Response, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
-    let record = {
-        let guard = state.assets.read().await;
-        guard.get(&asset_id).cloned()
-    }
-    .ok_or_else(|| {
-        AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
-    })?;
+    let record = state
+        .ephemeral
+        .get_asset(&asset_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
+        })?;
 
     // Anti-IDOR: retorna 404 para evitar enumeração de assets de outros usuários.
     if record.owner_subject != identity.subject || record.expires_at < Utc::now() {
@@ -242,13 +239,13 @@ pub async fn get_asset_proxy(
     Query(query): Query<ProxyQuery>,
 ) -> Result<Response, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
-    let record = {
-        let guard = state.assets.read().await;
-        guard.get(&asset_id).cloned()
-    }
-    .ok_or_else(|| {
-        AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
-    })?;
+    let record = state
+        .ephemeral
+        .get_asset(&asset_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
+        })?;
 
     if record.owner_subject != identity.subject || record.expires_at < Utc::now() {
         return Err(AppError::not_found(
@@ -300,24 +297,24 @@ pub async fn delete_asset(
 ) -> Result<StatusCode, AppError> {
     let identity = resolve_identity(&headers, &state).await?;
 
-    let (primary, proxy) = {
-        let mut guard = state.assets.write().await;
-        let existing = guard.get(&asset_id).cloned().ok_or_else(|| {
+    let existing = state
+        .ephemeral
+        .get_asset(&asset_id)
+        .await?
+        .ok_or_else(|| {
             AppError::not_found("ASSET_NOT_FOUND", "errors.asset.notFound", "asset não encontrado")
         })?;
-        if existing.owner_subject != identity.subject {
-            return Err(AppError::not_found(
-                "ASSET_NOT_FOUND",
-                "errors.asset.notFound",
-                "asset não encontrado",
-            ));
-        }
-        guard.remove(&asset_id);
-        let proxy_removed = existing
-            .proxy_asset_id
-            .as_deref()
-            .and_then(|pid| guard.remove(pid));
-        (existing, proxy_removed)
+    if existing.owner_subject != identity.subject {
+        return Err(AppError::not_found(
+            "ASSET_NOT_FOUND",
+            "errors.asset.notFound",
+            "asset não encontrado",
+        ));
+    }
+    let primary = state.ephemeral.delete_asset(&asset_id).await?.unwrap_or(existing);
+    let proxy = match primary.proxy_asset_id.as_deref() {
+        Some(pid) => state.ephemeral.delete_asset(pid).await?,
+        None => None,
     };
 
     let _ = state.storage.delete_object(&primary.object_key).await;
@@ -345,12 +342,8 @@ pub async fn export_transparent_png(
     let identity = resolve_identity(&headers, &state).await?;
     let now = Utc::now();
 
-    let (source_rec, mask_rec) = {
-        let guard = state.assets.read().await;
-        let src = guard.get(&asset_id).cloned();
-        let msk = guard.get(&query.mask_asset_id).cloned();
-        (src, msk)
-    };
+    let source_rec = state.ephemeral.get_asset(&asset_id).await?;
+    let mask_rec = state.ephemeral.get_asset(&query.mask_asset_id).await?;
 
     let source = source_rec
         .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
@@ -418,12 +411,8 @@ pub async fn export_patch_composite_png(
     let identity = resolve_identity(&headers, &state).await?;
     let now = Utc::now();
 
-    let (source_rec, patch_rec) = {
-        let guard = state.assets.read().await;
-        let src = guard.get(&asset_id).cloned();
-        let ptc = guard.get(&query.patch_asset_id).cloned();
-        (src, ptc)
-    };
+    let source_rec = state.ephemeral.get_asset(&asset_id).await?;
+    let patch_rec = state.ephemeral.get_asset(&query.patch_asset_id).await?;
 
     let source = source_rec
         .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
