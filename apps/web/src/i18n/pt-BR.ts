@@ -198,6 +198,8 @@ export const ptBR = {
     "errors.job.unsupportedScaleFactor": "Fator de escala não permitido para o plano atual.",
     "errors.job.upscaleExceedsTier": "A resolução final do upscale excede o limite do plano atual.",
     "errors.job.notFound": "Job não encontrado.",
+    "errors.job.cloudWorkerOffline":
+      "Processamento em Nuvem · GPU indisponível neste ambiente (worker offline). Use o modo Local · WebGPU para remoção de fundo.",
     "errors.asset.notFound": "Asset não encontrado ou expirado.",
     "errors.quota.exceeded": "Cota ou concorrência máxima atingida para o plano atual.",
     "errors.quota.freeTierPaused":

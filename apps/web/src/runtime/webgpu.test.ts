@@ -6,6 +6,7 @@ import {
   resolveExecutionMode,
 } from "./capabilities";
 import {
+  decodeOutputToAlphaRgba,
   DEFAULT_COLD_TIMEOUT_MS,
   DEFAULT_INFERENCE_TIMEOUT_MS,
   float16BitsToFloat32,
@@ -14,6 +15,7 @@ import {
   logitsToAlphaRgba,
   logWebGpuDevDiagnostic,
   normalizeRgbToNchwFloat32,
+  refineAlphaProbabilities,
 } from "./localInference";
 import {
   clearModelCache,
@@ -365,5 +367,44 @@ describe("Local inference pure tensor math and catalog", () => {
       "https://cdn.example.com/ort/1.31.1/",
     );
     expect(resolveOrtWasmPaths("/static/ort")).toBe("/static/ort/");
+  });
+
+  it("propagates FP16 rounding carry without collapsing near-2.0 normalized values to 1.0", () => {
+    expect(float16BitsToFloat32(float32ToFloat16Bits(0))).toBe(0);
+    expect(float16BitsToFloat32(float32ToFloat16Bits(-1.25))).toBeCloseTo(-1.25, 3);
+    expect(float16BitsToFloat32(float32ToFloat16Bits(1.9999))).toBeCloseTo(2.0, 3);
+    expect(float16BitsToFloat32(float32ToFloat16Bits(2.64))).toBeCloseTo(2.64, 2);
+  });
+
+  it("recovers low-contrast foreground pixels via hysteresis while keeping background halo-free", () => {
+    const w = 16;
+    const h = 16;
+    const probs = new Float32Array(w * h);
+    // Fundo com ruído fraco (deve zerar completamente sem halo).
+    probs.fill(0.03);
+    // Ruído isolado no canto do fundo (deve permanecer 0).
+    probs[1 * w + 1] = 0.04;
+
+    // Sujeito confiante (bloco central 6x6).
+    for (let y = 5; y <= 10; y += 1) {
+      for (let x = 5; x <= 10; x += 1) {
+        probs[y * w + x] = 0.9;
+      }
+    }
+    // Região clara/baixo contraste (ex.: camiseta branca) cercada pelo sujeito.
+    probs[7 * w + 7] = 0.28;
+    probs[7 * w + 8] = 0.28;
+
+    const refined = refineAlphaProbabilities(probs, w, h);
+    expect(refined[0]).toBe(0);
+    expect(refined[1 * w + 1]).toBe(0);
+    expect(refined[7 * w + 7]).toBeGreaterThan(0.65);
+    expect(refined[5 * w + 5]).toBe(1);
+
+    const rgba = decodeOutputToAlphaRgba(probs, w, h);
+    expect(rgba[3]).toBe(0);
+    expect(rgba[(7 * w + 7) * 4 + 3]).toBeGreaterThan(165);
+    expect(rgba[(5 * w + 5) * 4 + 3]).toBe(255);
+    expect(ptBR.errors["errors.job.cloudWorkerOffline"].length).toBeGreaterThan(0);
   });
 });

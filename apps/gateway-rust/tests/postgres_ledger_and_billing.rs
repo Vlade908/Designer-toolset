@@ -143,6 +143,7 @@ fn build_test_state(pg: PgStore, tiers: TiersConfig, webhook_secret: &str) -> Ap
         session_ttl_seconds: 86_400,
         cookie_same_site: CookieSameSite::Lax,
         free_tier_paused: false,
+        cloud_worker_enabled: true,
         storage_backend: "memory".to_owned(),
         s3_endpoint: String::new(),
         s3_bucket: String::new(),

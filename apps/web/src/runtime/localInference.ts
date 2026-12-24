@@ -1,4 +1,23 @@
+import {
+  applyAlphaCurve,
+  DEFAULT_MASK_REFINEMENT,
+  decodeOutputToAlphaRgba,
+  float16BitsToFloat32,
+  float32ToFloat16Bits,
+  type MaskRefinementOptions,
+  refineAlphaProbabilities,
+} from "./maskPostprocess";
 import type { LocalModelSpec } from "./modelCatalog";
+
+export {
+  applyAlphaCurve,
+  DEFAULT_MASK_REFINEMENT,
+  decodeOutputToAlphaRgba,
+  float16BitsToFloat32,
+  float32ToFloat16Bits,
+  type MaskRefinementOptions,
+  refineAlphaProbabilities,
+};
 
 export const DEFAULT_COLD_TIMEOUT_MS = 120_000;
 export const DEFAULT_INFERENCE_TIMEOUT_MS = 60_000;
@@ -52,41 +71,6 @@ export function logWebGpuDevDiagnostic(
   });
 }
 
-export function float32ToFloat16Bits(val: number): number {
-  const f32 = new Float32Array(1);
-  const u32 = new Uint32Array(f32.buffer);
-  f32[0] = val;
-  const x = u32[0] ?? 0;
-
-  const sign = (x >> 16) & 0x8000;
-  let exp = ((x >> 23) & 0xff) - 127 + 15;
-  let mant = x & 0x007fffff;
-
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant = (mant | 0x00800000) >> (1 - exp);
-    return sign | ((mant + 0x00001000) >> 13);
-  }
-  if (exp >= 31) {
-    return sign | 0x7c00;
-  }
-  return sign | (exp << 10) | ((mant + 0x00001000) >> 13);
-}
-
-export function float16BitsToFloat32(bits: number): number {
-  const sign = (bits & 0x8000) !== 0 ? -1 : 1;
-  const exp = (bits >> 10) & 0x1f;
-  const mant = bits & 0x03ff;
-
-  if (exp === 0) {
-    return mant === 0 ? sign * 0 : sign * Math.pow(2, -14) * (mant / 1024);
-  }
-  if (exp === 31) {
-    return mant === 0 ? sign * Infinity : Number.NaN;
-  }
-  return sign * Math.pow(2, exp - 15) * (1 + mant / 1024);
-}
-
 export function normalizeRgbToNchwFloat32(
   rgba: Uint8ClampedArray,
   size: number,
@@ -108,29 +92,7 @@ export function normalizeRgbToNchwFloat32(
 }
 
 export function logitsToAlphaRgba(values: ArrayLike<number>, hw: number): Uint8ClampedArray {
-  let minVal = Number.POSITIVE_INFINITY;
-  let maxVal = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < hw; i += 1) {
-    const v = values[i] ?? 0;
-    if (Number.isFinite(v)) {
-      if (v < minVal) minVal = v;
-      if (v > maxVal) maxVal = v;
-    }
-  }
-  const needsSigmoid = minVal < -0.01 || maxVal > 1.01;
-  const rgba = new Uint8ClampedArray(hw * 4);
-  for (let i = 0; i < hw; i += 1) {
-    const v = values[i] ?? 0;
-    const safe = Number.isFinite(v) ? v : 0;
-    const prob = needsSigmoid ? 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, safe)))) : safe;
-    const clamped = Math.min(1, Math.max(0, prob));
-    const off = i * 4;
-    rgba[off] = 255;
-    rgba[off + 1] = 255;
-    rgba[off + 2] = 255;
-    rgba[off + 3] = Math.round(clamped * 255);
-  }
-  return rgba;
+  return decodeOutputToAlphaRgba(values, hw, 1, { refinement: false });
 }
 
 export interface LocalProxyPreview {
@@ -200,6 +162,8 @@ export async function composeLocalTransparentPng(file: File, maskBlob: Blob): Pr
       throw new Error("Contexto 2D indisponível para exportar PNG transparente");
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(srcBitmap, 0, 0);
     ctx.globalCompositeOperation = "destination-in";
     ctx.drawImage(maskBitmap, 0, 0, canvas.width, canvas.height);
@@ -296,6 +260,8 @@ export class LocalWebGpuRunner {
       bitmap.close();
       throw new LocalInferenceError("WEBGPU_INFERENCE_FAILED", "Contexto 2D indisponível");
     }
+    ictx.imageSmoothingEnabled = true;
+    ictx.imageSmoothingQuality = "high";
     ictx.drawImage(bitmap, 0, 0, spec.inputSize, spec.inputSize);
     bitmap.close();
 
@@ -429,6 +395,8 @@ export class LocalWebGpuRunner {
     if (!octx) {
       throw new LocalInferenceError("WEBGPU_INFERENCE_FAILED", "Falha ao redimensionar máscara");
     }
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = "high";
     octx.drawImage(smallCanvas, 0, 0, origW, origH);
 
     const maskBlob = await new Promise<Blob | null>((resolve) => {

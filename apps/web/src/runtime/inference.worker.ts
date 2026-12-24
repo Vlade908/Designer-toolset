@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { decodeOutputToAlphaRgba, float32ToFloat16Bits } from "./maskPostprocess";
 import { resolveOrtWasmPaths } from "./modelCatalog";
 
 type OrtModule = typeof import("onnxruntime-web/webgpu");
@@ -99,41 +100,6 @@ function hookWebGpuDeviceLost(ort: OrtModule): void {
   }
 }
 
-function float32ToFloat16Bits(val: number): number {
-  const f32 = new Float32Array(1);
-  const u32 = new Uint32Array(f32.buffer);
-  f32[0] = val;
-  const x = u32[0] ?? 0;
-
-  const sign = (x >> 16) & 0x8000;
-  let exp = ((x >> 23) & 0xff) - 127 + 15;
-  let mant = x & 0x007fffff;
-
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant = (mant | 0x00800000) >> (1 - exp);
-    return sign | ((mant + 0x00001000) >> 13);
-  }
-  if (exp >= 31) {
-    return sign | 0x7c00;
-  }
-  return sign | (exp << 10) | ((mant + 0x00001000) >> 13);
-}
-
-function float16BitsToFloat32(bits: number): number {
-  const sign = (bits & 0x8000) !== 0 ? -1 : 1;
-  const exp = (bits >> 10) & 0x1f;
-  const mant = bits & 0x03ff;
-
-  if (exp === 0) {
-    return mant === 0 ? sign * 0 : sign * Math.pow(2, -14) * (mant / 1024);
-  }
-  if (exp === 31) {
-    return mant === 0 ? sign * Infinity : Number.NaN;
-  }
-  return sign * Math.pow(2, exp - 15) * (1 + mant / 1024);
-}
-
 function classifyError(err: unknown): RunWorkerFailure["errorCode"] {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   if (msg.includes("oom") || msg.includes("out of memory") || msg.includes("allocation")) {
@@ -203,35 +169,6 @@ function buildInputFloat32(
   return out;
 }
 
-function decodeOutputToAlphaRgba(data: Float32Array | Uint16Array, isFp16: boolean, hw: number): Uint8ClampedArray {
-  const vals = new Float32Array(hw);
-  let minVal = Number.POSITIVE_INFINITY;
-  let maxVal = Number.NEGATIVE_INFINITY;
-
-  for (let i = 0; i < hw; i += 1) {
-    const v = isFp16 ? float16BitsToFloat32(data[i] ?? 0) : (data[i] ?? 0);
-    const safe = Number.isFinite(v) ? v : 0;
-    vals[i] = safe;
-    if (safe < minVal) minVal = safe;
-    if (safe > maxVal) maxVal = safe;
-  }
-
-  const needsSigmoid = minVal < -0.01 || maxVal > 1.01;
-  const rgba = new Uint8ClampedArray(hw * 4);
-  for (let i = 0; i < hw; i += 1) {
-    const raw = vals[i] ?? 0;
-    const prob = needsSigmoid ? 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, raw)))) : raw;
-    const clamped = Math.min(1, Math.max(0, prob));
-    const byte = Math.round(clamped * 255);
-    const off = i * 4;
-    rgba[off] = 255;
-    rgba[off + 1] = 255;
-    rgba[off + 2] = 255;
-    rgba[off + 3] = byte;
-  }
-  return rgba;
-}
-
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   if (msg.type === "reset") {
@@ -257,8 +194,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       throw new Error("assinatura de entrada/saída ONNX inválida");
     }
 
-    const hw = msg.size * msg.size;
-    const nchwF32 = buildInputFloat32(new Uint8ClampedArray(msg.rgbaBuffer), msg.size, msg.mean, msg.std);
+    const nchwF32 = buildInputFloat32(
+      new Uint8ClampedArray(msg.rgbaBuffer),
+      msg.size,
+      msg.mean,
+      msg.std,
+    );
 
     const inputMeta = active.inputMetadata[0];
     const inputType =
@@ -295,7 +236,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     const isFp16Out = outputTensor.type === "float16";
     const outData = outputTensor.data as Float32Array | Uint16Array;
-    const alphaRgba = decodeOutputToAlphaRgba(outData, isFp16Out, hw);
+    const alphaRgba = decodeOutputToAlphaRgba(outData, msg.size, msg.size, {
+      isFp16: isFp16Out,
+    });
 
     const response: RunWorkerSuccess = {
       ok: true,

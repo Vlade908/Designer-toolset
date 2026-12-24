@@ -350,6 +350,7 @@ mod tests {
             session_ttl_seconds: 3600,
             cookie_same_site: same_site,
             free_tier_paused: false,
+            cloud_worker_enabled: true,
             storage_backend: "memory".to_owned(),
             s3_endpoint: String::new(),
             s3_bucket: String::new(),
@@ -396,6 +397,13 @@ mod tests {
     }
 
     fn build_upload_test_router(max_upload_bytes: usize) -> Router {
+        build_test_router_with_config(max_upload_bytes, true).0
+    }
+
+    fn build_test_router_with_config(
+        max_upload_bytes: usize,
+        cloud_worker_enabled: bool,
+    ) -> (Router, Arc<dyn LedgerStore>) {
         use crate::adapters::{
             billing::MockBillingProvider, queue::InMemoryQueue, storage::InMemoryStorage,
         };
@@ -434,10 +442,12 @@ mod tests {
         };
         let mut config = test_config("local", CookieSameSite::Lax);
         config.tiers = tiers.clone();
+        config.cloud_worker_enabled = cloud_worker_enabled;
 
+        let ledger: Arc<dyn LedgerStore> = Arc::new(QuotaLedger::new(tiers));
         let state = AppState {
             config: Arc::new(config),
-            ledger: Arc::new(QuotaLedger::new(tiers)),
+            ledger: Arc::clone(&ledger),
             billing_store: Arc::new(InMemoryBillingStore::default()),
             session_store: Arc::new(InMemorySessionStore::default()),
             billing_provider: Arc::new(MockBillingProvider::new(
@@ -450,7 +460,7 @@ mod tests {
             sanitizer_semaphore: Arc::new(Semaphore::new(2)),
         };
 
-        build_router(state)
+        (build_router(state), ledger)
     }
 
     fn build_multipart_body(boundary: &str, file_bytes: &[u8]) -> Vec<u8> {
@@ -528,5 +538,37 @@ mod tests {
             response.ok().map(|r| r.status()),
             Some(StatusCode::PAYLOAD_TOO_LARGE)
         );
+    }
+
+    #[tokio::test]
+    async fn create_job_returns_503_without_reserving_credit_when_cloud_worker_offline() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (router, ledger) = build_test_router_with_config(15 * 1024 * 1024, false);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/jobs")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "idem-worker-offline")
+            .header("x-gdet-subject", "u-offline")
+            .body(Body::from(
+                r#"{"operation":"remove_bg","sourceAssetId":"ast-1","executionMode":"server"}"#,
+            ));
+
+        let Ok(request) = req else {
+            assert!(false, "falha ao construir request create_job");
+            return;
+        };
+
+        let response = router.oneshot(request).await;
+        assert_eq!(
+            response.ok().map(|r| r.status()),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        let snap = ledger.snapshot("u-offline", TierName::Free).await;
+        assert_eq!(snap.ok().map(|s| s.reserved), Some(0));
     }
 }

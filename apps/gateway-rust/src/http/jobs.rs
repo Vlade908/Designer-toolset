@@ -96,6 +96,17 @@ pub async fn create_job(
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), AppError> {
     let identity = resolve_identity(&headers, &state).await?;
+    if !state.config.cloud_worker_enabled {
+        tracing::warn!(
+            operation = req.operation.as_str(),
+            "job rejeitado: CLOUD_WORKER_ENABLED=false (nenhum worker ativo neste ambiente)"
+        );
+        return Err(AppError::unavailable_with_code(
+            "CLOUD_WORKER_OFFLINE",
+            "errors.job.cloudWorkerOffline",
+            "worker de processamento em nuvem indisponível neste ambiente",
+        ));
+    }
     if identity.tier == crate::config::TierName::Free && state.config.free_tier_paused {
         return Err(AppError::unavailable_with_code(
             "FREE_TIER_PAUSED",

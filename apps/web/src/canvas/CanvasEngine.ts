@@ -594,6 +594,8 @@ export class CanvasEngine {
         return;
       }
       octx.clearRect(0, 0, offscreen.width, offscreen.height);
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = "high";
       octx.drawImage(this.proxyBitmap, 0, 0);
       octx.globalCompositeOperation = "destination-in";
       octx.drawImage(this.maskBitmap, 0, 0, offscreen.width, offscreen.height);

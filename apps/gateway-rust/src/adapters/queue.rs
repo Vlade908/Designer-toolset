@@ -525,10 +525,13 @@ pub async fn sweep_timed_out_jobs(
 ) -> usize {
     let now = Utc::now();
     let cutoff = now - chrono::Duration::seconds(timeout_seconds as i64);
-    let timed_out = ephemeral
-        .list_stale_active_jobs(cutoff, 100)
-        .await
-        .unwrap_or_default();
+    let timed_out = match ephemeral.list_stale_active_jobs(cutoff, 100).await {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            tracing::warn!(error = %err, "falha ao listar jobs ativos expirados no sweeper");
+            return 0;
+        }
+    };
 
     let mut refunded_count = 0_usize;
     for job in timed_out {
@@ -558,6 +561,12 @@ pub async fn sweep_timed_out_jobs(
             .await
             .unwrap_or(LedgerState::Refunded);
         refunded_count += 1;
+        tracing::warn!(
+            job_id = %job.job_id,
+            ledger_entry_id = %job.ledger_entry_id,
+            timeout_seconds,
+            "job expirado em fila/processamento; crédito estornado automaticamente"
+        );
 
         let _ = queue.mark_cancelled(&job.job_id, 300).await;
         let _ = queue
