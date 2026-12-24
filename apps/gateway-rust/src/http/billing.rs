@@ -201,12 +201,21 @@ pub async fn create_portal(
         .await?;
     let customer_id = sub.as_ref().and_then(|s| s.provider_customer_id.as_deref());
 
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("portal_{}", Uuid::now_v7()));
+
     let portal = state
         .billing_provider
         .create_portal_session(
             &identity.subject,
             customer_id,
             &state.config.billing_success_url,
+            &idempotency_key,
         )
         .await?;
 
