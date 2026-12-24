@@ -5,15 +5,29 @@ import {
   type CanvasTool,
   type CompareViewMode,
   type MaskHistoryState,
+  type MaskRefineState,
   type PatchPlacement,
   type ResultLayerKind,
 } from "../canvas/CanvasEngine";
+import {
+  DEFAULT_REFINE_BRUSH_SIZE_PX,
+  DEFAULT_REFINE_HARDNESS,
+  MAX_REFINE_BRUSH_SIZE_PX,
+  MIN_REFINE_BRUSH_SIZE_PX,
+} from "../canvas/maskBrush";
+import {
+  DEFAULT_SMART_TOLERANCE,
+  MAX_SMART_TOLERANCE,
+  MIN_SMART_TOLERANCE,
+} from "../canvas/smartSelect";
 import type { NormalizedRoi } from "../document/types";
 import { messages } from "../i18n";
 
 export interface CanvasStageHandle {
   exportMask: () => Promise<{ blob: Blob; roi: NormalizedRoi } | null>;
   clearMask: () => void;
+  exportRefinedMask: () => Promise<Blob | null>;
+  resetRefinedMask: () => void;
 }
 
 interface CanvasStageProps {
@@ -22,6 +36,9 @@ interface CanvasStageProps {
   resultLayerKind: ResultLayerKind | null;
   patchPlacement: PatchPlacement | null;
   inpaintMode: boolean;
+  refineMode: boolean;
+  onRefineModeChange?: (enabled: boolean) => void;
+  onRefineStateChange?: (state: MaskRefineState) => void;
   onMaskStateChange?: (state: MaskHistoryState) => void;
   onProxyError?: () => void;
 }
@@ -33,6 +50,9 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
     resultLayerKind,
     patchPlacement,
     inpaintMode,
+    refineMode,
+    onRefineModeChange,
+    onRefineStateChange,
     onMaskStateChange,
     onProxyError,
   },
@@ -43,15 +63,34 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
   const engineRef = useRef<CanvasEngine | null>(null);
   const onProxyErrorRef = useRef(onProxyError);
   const onMaskStateRef = useRef(onMaskStateChange);
+  const onRefineStateRef = useRef(onRefineStateChange);
+  const onRefineModeRef = useRef(onRefineModeChange);
+  const smartWarnTimerRef = useRef<number | null>(null);
+  const spacePrevToolRef = useRef<CanvasTool | null>(null);
   onProxyErrorRef.current = onProxyError;
   onMaskStateRef.current = onMaskStateChange;
+  onRefineStateRef.current = onRefineStateChange;
+  onRefineModeRef.current = onRefineModeChange;
 
   const [zoomPercent, setZoomPercent] = useState(100);
   const [viewMode, setViewMode] = useState<CompareViewMode>("after");
   const [backdrop, setBackdrop] = useState<BackdropStyle>("checkerboard");
   const [splitPercent, setSplitPercent] = useState(50);
   const [tool, setTool] = useState<CanvasTool>("pan");
-  const [brushSize, setBrushSize] = useState(28);
+  const [brushSize, setBrushSize] = useState(DEFAULT_REFINE_BRUSH_SIZE_PX);
+  const [refineBrushSize, setRefineBrushSize] = useState(DEFAULT_REFINE_BRUSH_SIZE_PX);
+  const [refineHardnessPct, setRefineHardnessPct] = useState(
+    Math.round(DEFAULT_REFINE_HARDNESS * 100),
+  );
+  const [smartTolerance, setSmartTolerance] = useState(DEFAULT_SMART_TOLERANCE);
+  const [showRemovedOverlay, setShowRemovedOverlay] = useState(true);
+  const [smartLimitWarning, setSmartLimitWarning] = useState(false);
+  const [refineState, setRefineState] = useState<MaskRefineState>({
+    isDirty: false,
+    canUndo: false,
+    canRedo: false,
+    revision: 0,
+  });
   const [maskState, setMaskState] = useState<MaskHistoryState>({
     hasMask: false,
     canUndo: false,
@@ -61,6 +100,9 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
   useImperativeHandle(ref, () => ({
     exportMask: async () => (engineRef.current ? engineRef.current.exportMaskPngAndRoi() : null),
     clearMask: () => engineRef.current?.clearMask(),
+    exportRefinedMask: async () =>
+      engineRef.current ? engineRef.current.exportRefinedMaskBlob() : null,
+    resetRefinedMask: () => engineRef.current?.resetRefinedMask(),
   }));
 
   useEffect(() => {
@@ -72,6 +114,20 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
       onMaskStateChange: (next) => {
         setMaskState(next);
         onMaskStateRef.current?.(next);
+      },
+      onRefineStateChange: (next) => {
+        setRefineState(next);
+        onRefineStateRef.current?.(next);
+      },
+      onSmartSelectLimit: () => {
+        setSmartLimitWarning(true);
+        if (smartWarnTimerRef.current !== null) {
+          window.clearTimeout(smartWarnTimerRef.current);
+        }
+        smartWarnTimerRef.current = window.setTimeout(() => {
+          setSmartLimitWarning(false);
+          smartWarnTimerRef.current = null;
+        }, 5000);
       },
     });
     engineRef.current = engine;
@@ -88,6 +144,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
     window.addEventListener("resize", syncSize);
 
     return () => {
+      if (smartWarnTimerRef.current !== null) {
+        window.clearTimeout(smartWarnTimerRef.current);
+        smartWarnTimerRef.current = null;
+      }
       window.removeEventListener("resize", syncSize);
       observer.disconnect();
       engine.dispose();
@@ -142,32 +202,161 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
   }, [splitPercent]);
 
   useEffect(() => {
-    const nextTool: CanvasTool = inpaintMode ? tool : "pan";
-    engineRef.current?.setTool(nextTool);
-  }, [inpaintMode, tool]);
+    engineRef.current?.setRefineMode(refineMode && resultLayerKind === "mask");
+    if (refineMode && resultLayerKind === "mask") {
+      setShowRemovedOverlay(true);
+      setSmartLimitWarning(false);
+      setTool("restore");
+    } else if (!inpaintMode) {
+      setTool("pan");
+      setSmartLimitWarning(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refineMode, resultLayerKind]);
 
   useEffect(() => {
-    if (inpaintMode && proxyUrl && tool === "pan") {
+    const isRefineActive = refineMode && resultLayerKind === "mask";
+    const nextTool: CanvasTool = isRefineActive || inpaintMode ? tool : "pan";
+    engineRef.current?.setTool(nextTool);
+  }, [inpaintMode, refineMode, resultLayerKind, tool]);
+
+  useEffect(() => {
+    if (inpaintMode && !refineMode && proxyUrl && tool === "pan") {
       setTool("brush");
-    } else if (!inpaintMode && tool !== "pan") {
+    } else if (!inpaintMode && !refineMode && tool !== "pan") {
       setTool("pan");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inpaintMode, proxyUrl]);
+  }, [inpaintMode, refineMode, proxyUrl]);
 
   useEffect(() => {
-    engineRef.current?.setBrushSize(brushSize);
-  }, [brushSize]);
+    engineRef.current?.setBrushSize(refineMode ? refineBrushSize : brushSize);
+  }, [brushSize, refineBrushSize, refineMode]);
+
+  useEffect(() => {
+    engineRef.current?.setBrushHardness(refineHardnessPct / 100);
+  }, [refineHardnessPct]);
+
+  useEffect(() => {
+    engineRef.current?.setShowRemovedOverlay(showRemovedOverlay);
+  }, [showRemovedOverlay]);
+
+  useEffect(() => {
+    engineRef.current?.setSmartTolerance(smartTolerance);
+  }, [smartTolerance]);
+
+  // Atalhos de teclado no modo Refinar (ignora inputs/textareas/selects).
+  useEffect(() => {
+    if (!refineMode || resultLayerKind !== "mask") return;
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableTarget(event.target)) return;
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+
+      if (mod && key === "z" && !event.shiftKey) {
+        event.preventDefault();
+        engineRef.current?.undoRefine();
+        return;
+      }
+      if ((mod && key === "z" && event.shiftKey) || (event.ctrlKey && key === "y")) {
+        event.preventDefault();
+        engineRef.current?.redoRefine();
+        return;
+      }
+      if (event.key === "[") {
+        event.preventDefault();
+        setRefineBrushSize((prev) =>
+          Math.max(MIN_REFINE_BRUSH_SIZE_PX, prev - (prev <= 32 ? 4 : 8)),
+        );
+        return;
+      }
+      if (event.key === "]") {
+        event.preventDefault();
+        setRefineBrushSize((prev) =>
+          Math.min(MAX_REFINE_BRUSH_SIZE_PX, prev + (prev < 32 ? 4 : 8)),
+        );
+        return;
+      }
+      if (event.code === "Space") {
+        event.preventDefault();
+        if (!event.repeat && spacePrevToolRef.current === null) {
+          setTool((current) => {
+            spacePrevToolRef.current = current;
+            return "pan";
+          });
+        }
+        return;
+      }
+      if (key === "r" && !mod) {
+        setSmartLimitWarning(false);
+        setTool("restore");
+        return;
+      }
+      if (key === "e" && !mod) {
+        setSmartLimitWarning(false);
+        setTool("erase");
+        return;
+      }
+      if (key === "g" && !mod) {
+        setShowRemovedOverlay((prev) => !prev);
+        return;
+      }
+      if (event.key === "Escape") {
+        onRefineModeRef.current?.(false);
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space" && spacePrevToolRef.current !== null) {
+        const restoreTool = spacePrevToolRef.current;
+        spacePrevToolRef.current = null;
+        setTool(restoreTool);
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (spacePrevToolRef.current !== null) {
+        const restoreTool = spacePrevToolRef.current;
+        spacePrevToolRef.current = null;
+        setTool(restoreTool);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
+      spacePrevToolRef.current = null;
+    };
+  }, [refineMode, resultLayerKind]);
 
   const hasResult = Boolean(resultUrl && resultLayerKind);
   const showBackdropPicker = resultLayerKind === "mask";
+  const showRefineControls = refineMode && resultLayerKind === "mask" && Boolean(proxyUrl);
+  const activeBrushSize = refineMode ? refineBrushSize : brushSize;
   const cursorClass = !proxyUrl
     ? "cursor-default"
-    : tool === "brush" || tool === "eraser"
+    : tool === "brush" || tool === "eraser" || tool === "restore" || tool === "erase"
       ? "cursor-crosshair"
-      : "cursor-grab active:cursor-grabbing";
+      : tool === "smart_restore" || tool === "smart_erase"
+        ? "cursor-crosshair"
+        : "cursor-grab active:cursor-grabbing";
   const previewDiameterPx = Math.round(
-    6 + ((Math.min(120, Math.max(8, brushSize)) - 8) / (120 - 8)) * 20,
+    6 +
+      ((Math.min(MAX_REFINE_BRUSH_SIZE_PX, Math.max(MIN_REFINE_BRUSH_SIZE_PX, activeBrushSize)) -
+        MIN_REFINE_BRUSH_SIZE_PX) /
+        (MAX_REFINE_BRUSH_SIZE_PX - MIN_REFINE_BRUSH_SIZE_PX)) *
+        20,
   );
 
   return (
@@ -249,21 +438,204 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => engineRef.current?.fitToScreen()}
-          className="rounded border px-2 py-1 text-xs font-medium transition-colors hover:opacity-85"
-          style={{
-            borderColor: "var(--border-strong)",
-            color: "var(--text-primary)",
-            backgroundColor: "var(--bg-surface)",
-          }}
-        >
-          {messages.canvas.fitButton}
-        </button>
+        <div className="flex items-center gap-2">
+          {hasResult && showBackdropPicker && onRefineModeChange && (
+            <button
+              type="button"
+              onClick={() => onRefineModeChange(!refineMode)}
+              className="rounded border px-2.5 py-1 text-xs font-semibold transition-colors hover:opacity-90"
+              style={{
+                borderColor: refineMode ? "var(--accent-bg)" : "var(--border-strong)",
+                color: refineMode ? "var(--accent-fg)" : "var(--text-primary)",
+                backgroundColor: refineMode ? "var(--accent-bg)" : "var(--bg-surface)",
+              }}
+            >
+              {refineMode ? messages.refine.doneButton : messages.refine.openButton}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => engineRef.current?.fitToScreen()}
+            className="rounded border px-2 py-1 text-xs font-medium transition-colors hover:opacity-85"
+            style={{
+              borderColor: "var(--border-strong)",
+              color: "var(--text-primary)",
+              backgroundColor: "var(--bg-surface)",
+            }}
+          >
+            {messages.canvas.fitButton}
+          </button>
+        </div>
       </div>
 
-      {inpaintMode && proxyUrl && (
+      {showRefineControls && (
+        <div
+          className="flex flex-col gap-2 border-b px-3 py-2 text-[11px]"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
+              {(["restore", "erase", "smart_restore", "smart_erase", "pan"] as const).map((t) => {
+                const label =
+                  t === "restore"
+                    ? messages.refine.restore
+                    : t === "erase"
+                      ? messages.refine.erase
+                      : t === "smart_restore"
+                        ? messages.refine.smartRestore
+                        : t === "smart_erase"
+                          ? messages.refine.smartErase
+                          : messages.refine.pan;
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => {
+                      setSmartLimitWarning(false);
+                      setTool(t);
+                    }}
+                    className="min-h-[34px] px-2.5 py-1 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: tool === t ? "var(--accent-bg)" : "var(--bg-surface)",
+                      color: tool === t ? "var(--accent-fg)" : "var(--text-primary)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {(tool === "restore" || tool === "erase") && (
+              <>
+                <label className="flex items-center gap-2">
+                  <span>{messages.refine.brushSize}</span>
+                  <input
+                    type="range"
+                    min={MIN_REFINE_BRUSH_SIZE_PX}
+                    max={MAX_REFINE_BRUSH_SIZE_PX}
+                    value={refineBrushSize}
+                    aria-label={messages.refine.brushSize}
+                    onChange={(e) => setRefineBrushSize(Number(e.target.value))}
+                    className="w-24"
+                  />
+                  <span className="w-9 font-mono">{refineBrushSize}px</span>
+                  <span
+                    aria-hidden="true"
+                    title={messages.refine.brushSizePreview}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded border"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      backgroundColor: "var(--bg-elevated)",
+                    }}
+                  >
+                    <span
+                      className="block rounded-full"
+                      style={{
+                        width: `${previewDiameterPx}px`,
+                        height: `${previewDiameterPx}px`,
+                        borderWidth: "1.5px",
+                        borderStyle: tool === "erase" ? "dashed" : "solid",
+                        borderColor: "var(--text-primary)",
+                        boxShadow: "0 0 0 1px var(--bg-surface)",
+                      }}
+                    />
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2">
+                  <span>{messages.refine.hardness}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={refineHardnessPct}
+                    aria-label={messages.refine.hardness}
+                    onChange={(e) => setRefineHardnessPct(Number(e.target.value))}
+                    className="w-20"
+                  />
+                  <span className="w-9 font-mono">{refineHardnessPct}%</span>
+                </label>
+              </>
+            )}
+
+            {(tool === "smart_restore" || tool === "smart_erase") && (
+              <label className="flex items-center gap-2">
+                <span>{messages.refine.tolerance}</span>
+                <input
+                  type="range"
+                  min={MIN_SMART_TOLERANCE}
+                  max={MAX_SMART_TOLERANCE}
+                  value={smartTolerance}
+                  aria-label={messages.refine.tolerance}
+                  onChange={(e) => setSmartTolerance(Number(e.target.value))}
+                  className="w-24"
+                />
+                <span className="w-7 font-mono">{smartTolerance}</span>
+              </label>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowRemovedOverlay((prev) => !prev)}
+              aria-pressed={showRemovedOverlay}
+              className="rounded border px-2 py-1 text-[11px] font-medium"
+              style={{
+                borderColor: showRemovedOverlay ? "var(--text-primary)" : "var(--border-strong)",
+                backgroundColor: showRemovedOverlay ? "var(--bg-elevated)" : "var(--bg-surface)",
+                color: "var(--text-primary)",
+              }}
+            >
+              {messages.refine.ghostOverlay}
+            </button>
+
+            <div className="ml-auto flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                disabled={!refineState.canUndo}
+                onClick={() => engineRef.current?.undoRefine()}
+                className="rounded border px-2 py-1 disabled:opacity-40"
+                style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+              >
+                {messages.refine.undo}
+              </button>
+              <button
+                type="button"
+                disabled={!refineState.canRedo}
+                onClick={() => engineRef.current?.redoRefine()}
+                className="rounded border px-2 py-1 disabled:opacity-40"
+                style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+              >
+                {messages.refine.redo}
+              </button>
+              <button
+                type="button"
+                disabled={!refineState.isDirty}
+                onClick={() => engineRef.current?.resetRefinedMask()}
+                className="rounded border px-2 py-1 disabled:opacity-40"
+                style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+              >
+                {messages.refine.reset}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+            <span>{messages.refine.shortcutsHint}</span>
+            {smartLimitWarning && (
+              <span style={{ color: "var(--status-warn)" }}>
+                {messages.refine.smartLimitWarning}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {inpaintMode && !refineMode && proxyUrl && (
         <div
           className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-[11px]"
           style={{

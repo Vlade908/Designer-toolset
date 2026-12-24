@@ -30,7 +30,7 @@ import {
   uploadAsset,
   uploadMaskBlob,
 } from "./api/client";
-import type { MaskHistoryState } from "./canvas/CanvasEngine";
+import type { MaskHistoryState, MaskRefineState } from "./canvas/CanvasEngine";
 import { BillingModal } from "./components/BillingModal";
 import { CanvasStage, type CanvasStageHandle } from "./components/CanvasStage";
 import { errorMessageFromKey, messages } from "./i18n";
@@ -116,6 +116,13 @@ export function App() {
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
   const [activeResult, setActiveResult] = useState<JobResult | null>(null);
+  const [refineMode, setRefineMode] = useState(false);
+  const [refineState, setRefineState] = useState<MaskRefineState>({
+    isDirty: false,
+    canUndo: false,
+    canRedo: false,
+    revision: 0,
+  });
   const [maskState, setMaskState] = useState<MaskHistoryState>({
     hasMask: false,
     canUndo: false,
@@ -344,6 +351,8 @@ export function App() {
     revokeLocalProxy();
     saveActiveResult(null);
     setActiveResult(null);
+    setRefineMode(false);
+    setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
     setJob(null);
     setLocalFile(file);
 
@@ -402,6 +411,8 @@ export function App() {
       setLocalFile(null);
       setAsset(null);
       setActiveResult(null);
+      setRefineMode(false);
+      setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
       setJob(null);
       setNotice(messages.upload.discarded);
     } catch (err) {
@@ -419,6 +430,8 @@ export function App() {
     saveActiveAsset(null);
     saveActiveResult(null);
     setActiveResult(null);
+    setRefineMode(false);
+    setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
     setLocalFile(null);
     setAsset(null);
   }, [revokeLocalMask, revokeLocalProxy]);
@@ -460,20 +473,44 @@ export function App() {
     }
   };
 
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const handleLocalCutoutDownload = async () => {
-    if (!localFile || !localMaskBlob) return;
+    if (!localFile) return;
     setLocalExportBusy(true);
     setErrorText(null);
     try {
-      const cutout = await composeLocalTransparentPng(localFile, localMaskBlob);
-      const url = URL.createObjectURL(cutout);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "gdet-cutout.png";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const maskBlob = refineState.isDirty
+        ? await stageRef.current?.exportRefinedMask()
+        : localMaskBlob;
+      if (!maskBlob) return;
+      const cutout = await composeLocalTransparentPng(localFile, maskBlob);
+      triggerBlobDownload(cutout, "gdet-cutout.png");
+    } catch {
+      setErrorText(messages.errors.generic);
+    } finally {
+      setLocalExportBusy(false);
+    }
+  };
+
+  const handleRefinedMaskDownload = async () => {
+    setLocalExportBusy(true);
+    setErrorText(null);
+    try {
+      const maskBlob = refineState.isDirty
+        ? await stageRef.current?.exportRefinedMask()
+        : localMaskBlob;
+      if (!maskBlob) return;
+      triggerBlobDownload(maskBlob, "gdet-alpha-mask.png");
     } catch {
       setErrorText(messages.errors.generic);
     } finally {
@@ -529,6 +566,8 @@ export function App() {
     if (!asset) return;
     setErrorText(null);
     setNotice(null);
+    setRefineMode(false);
+    setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
 
     if (effectiveExecutionMode === "local_webgpu" && localFile) {
       revokeLocalMask();
@@ -1227,6 +1266,29 @@ export function App() {
                     )}
                     {asset && job.result.layerType === "mask" && isLocalResult && localMaskUrl && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
+                        {refineState.isDirty && (
+                          <span
+                            className="w-fit rounded border px-1.5 py-0.5 font-mono text-[10px]"
+                            style={{
+                              borderColor: "var(--status-ok)",
+                              color: "var(--status-ok)",
+                            }}
+                          >
+                            {messages.refine.refinedBadge}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setRefineMode((prev) => !prev)}
+                          className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
+                          style={{
+                            borderColor: refineMode ? "var(--accent-bg)" : "var(--border-strong)",
+                            color: "var(--text-primary)",
+                            backgroundColor: "var(--bg-elevated)",
+                          }}
+                        >
+                          {refineMode ? messages.refine.doneButton : messages.refine.openButton}
+                        </button>
                         <button
                           type="button"
                           disabled={localExportBusy}
@@ -1239,43 +1301,97 @@ export function App() {
                         >
                           {messages.job.downloadCutout}
                         </button>
-                        <a
-                          href={localMaskUrl}
-                          download="gdet-alpha-mask.png"
-                          className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
+                        <button
+                          type="button"
+                          disabled={localExportBusy}
+                          onClick={() => void handleRefinedMaskDownload()}
+                          className="rounded border px-2.5 py-1.5 text-center text-xs font-medium disabled:opacity-50"
                           style={{
                             borderColor: "var(--border-strong)",
                             color: "var(--text-primary)",
                           }}
                         >
                           {messages.job.downloadMask}
-                        </a>
+                        </button>
                       </div>
                     )}
                     {asset && job.result.layerType === "mask" && !isLocalResult && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
-                        <a
-                          href={getTransparentExportUrl(asset.assetId, job.result.assetId)}
-                          download="gdet-cutout.png"
-                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
-                          style={{
-                            backgroundColor: "var(--accent-bg)",
-                            color: "var(--accent-fg)",
-                          }}
-                        >
-                          {messages.job.downloadCutout}
-                        </a>
-                        <a
-                          href={getAssetUrl(job.result.assetId)}
-                          download="gdet-alpha-mask.png"
+                        {refineState.isDirty && (
+                          <span
+                            className="w-fit rounded border px-1.5 py-0.5 font-mono text-[10px]"
+                            style={{
+                              borderColor: "var(--status-ok)",
+                              color: "var(--status-ok)",
+                            }}
+                          >
+                            {messages.refine.refinedBadge}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setRefineMode((prev) => !prev)}
                           className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
                           style={{
-                            borderColor: "var(--border-strong)",
+                            borderColor: refineMode ? "var(--accent-bg)" : "var(--border-strong)",
                             color: "var(--text-primary)",
+                            backgroundColor: "var(--bg-elevated)",
                           }}
                         >
-                          {messages.job.downloadMask}
-                        </a>
+                          {refineMode ? messages.refine.doneButton : messages.refine.openButton}
+                        </button>
+                        {refineState.isDirty && localFile ? (
+                          <button
+                            type="button"
+                            disabled={localExportBusy}
+                            onClick={() => void handleLocalCutoutDownload()}
+                            className="rounded px-2.5 py-1.5 text-center text-xs font-semibold disabled:opacity-50"
+                            style={{
+                              backgroundColor: "var(--accent-bg)",
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {messages.job.downloadCutout}
+                          </button>
+                        ) : (
+                          <a
+                            href={getTransparentExportUrl(asset.assetId, job.result.assetId)}
+                            download="gdet-cutout.png"
+                            className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                            style={{
+                              backgroundColor: "var(--accent-bg)",
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {messages.job.downloadCutout}
+                          </a>
+                        )}
+                        {refineState.isDirty ? (
+                          <button
+                            type="button"
+                            disabled={localExportBusy}
+                            onClick={() => void handleRefinedMaskDownload()}
+                            className="rounded border px-2.5 py-1.5 text-center text-xs font-medium disabled:opacity-50"
+                            style={{
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {messages.job.downloadMask}
+                          </button>
+                        ) : (
+                          <a
+                            href={getAssetUrl(job.result.assetId)}
+                            download="gdet-alpha-mask.png"
+                            className="rounded border px-2.5 py-1.5 text-center text-xs font-medium"
+                            style={{
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {messages.job.downloadMask}
+                          </a>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1303,6 +1419,9 @@ export function App() {
           resultLayerKind={stageResultKind}
           patchPlacement={stagePatchPlacement}
           inpaintMode={operation === "inpaint"}
+          refineMode={refineMode}
+          onRefineModeChange={setRefineMode}
+          onRefineStateChange={setRefineState}
           onMaskStateChange={setMaskState}
           onProxyError={handleProxyError}
         />

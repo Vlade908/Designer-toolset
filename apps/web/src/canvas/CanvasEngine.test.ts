@@ -173,6 +173,10 @@ describe("CanvasEngine brush cursor preview helpers", () => {
     expect(shouldShowBrushCursor("brush", true, true, "touch", false, 1)).toBe(false);
     expect(shouldShowBrushCursor("brush", true, true, "mouse", true, 1)).toBe(false);
     expect(shouldShowBrushCursor("eraser", true, true, "mouse", false, 2)).toBe(false);
+    expect(shouldShowBrushCursor("restore", true, true, "mouse", false, 0)).toBe(true);
+    expect(shouldShowBrushCursor("erase", true, true, "pen", false, 1)).toBe(true);
+    expect(shouldShowBrushCursor("smart_restore", true, true, "mouse", false, 0)).toBe(false);
+    expect(shouldShowBrushCursor("smart_erase", true, true, "mouse", false, 0)).toBe(false);
   });
 });
 
@@ -205,5 +209,11 @@ describe("i18n catalog integrity", () => {
     expect(ptBR.mask.brushSizePreview.length).toBeGreaterThan(0);
     expect(ptBR.errors["errors.job.ownershipAttestationRequired"].length).toBeGreaterThan(0);
     expect(ptBR.job.ledgerStates.refunded.length).toBeGreaterThan(0);
+    expect(ptBR.refine.openButton.length).toBeGreaterThan(0);
+    expect(ptBR.refine.restore.length).toBeGreaterThan(0);
+    expect(ptBR.refine.erase.length).toBeGreaterThan(0);
+    expect(ptBR.refine.smartRestore.length).toBeGreaterThan(0);
+    expect(ptBR.refine.smartErase.length).toBeGreaterThan(0);
+    expect(ptBR.refine.smartLimitWarning.length).toBeGreaterThan(0);
   });
 });

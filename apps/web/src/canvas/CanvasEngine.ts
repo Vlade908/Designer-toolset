@@ -1,4 +1,25 @@
 import type { NormalizedPoint, NormalizedRoi } from "../document/types";
+import {
+  buildBrushStampRgba,
+  clampRect,
+  computeStrokeBounds,
+  DEFAULT_REFINE_BRUSH_SIZE_PX,
+  DEFAULT_REFINE_HARDNESS,
+  type DirtyRect,
+  interpolateStrokePoints,
+  MaskPatchHistory,
+  type MaskRefineState,
+  MAX_REFINE_HISTORY_ENTRIES,
+  unionRect,
+} from "./maskBrush";
+import {
+  computeSmartSelectRegion,
+  DEFAULT_SMART_TOLERANCE,
+  MAX_SMART_TOLERANCE,
+  MIN_SMART_TOLERANCE,
+} from "./smartSelect";
+
+export type { MaskRefineState };
 
 export interface ViewportTransform {
   scale: number;
@@ -9,7 +30,14 @@ export interface ViewportTransform {
 export type CompareViewMode = "after" | "before" | "split";
 export type BackdropStyle = "checkerboard" | "dark" | "light";
 export type ResultLayerKind = "mask" | "raster" | "patch";
-export type CanvasTool = "pan" | "brush" | "eraser";
+export type CanvasTool =
+  | "pan"
+  | "brush"
+  | "eraser"
+  | "restore"
+  | "erase"
+  | "smart_restore"
+  | "smart_erase";
 
 export interface PatchPlacement {
   offsetX: number;
@@ -67,7 +95,10 @@ export function shouldShowBrushCursor(
   activePointerCount: number,
 ): boolean {
   return (
-    (tool === "brush" || tool === "eraser") &&
+    (tool === "brush" ||
+      tool === "eraser" ||
+      tool === "restore" ||
+      tool === "erase") &&
     hasImage &&
     pointerActive &&
     pointerType !== "touch" &&
@@ -201,13 +232,28 @@ export class CanvasEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
   private proxyBitmap: ImageBitmap | null = null;
-  private maskBitmap: ImageBitmap | null = null;
+  private proxyRgba: Uint8ClampedArray | null = null;
+  private baseMaskBitmap: ImageBitmap | null = null;
+  private workingMaskCanvas: HTMLCanvasElement | null = null;
+  private workingMaskCtx: CanvasRenderingContext2D | null = null;
   private resultRasterBitmap: ImageBitmap | null = null;
   private patchBitmap: ImageBitmap | null = null;
   private patchPlacement: PatchPlacement | null = null;
   private resultLayerKind: ResultLayerKind | null = null;
   private compositeCanvas: HTMLCanvasElement | null = null;
   private checkerboardPattern: CanvasPattern | null = null;
+
+  // Refino não destrutivo de máscara alpha (dirty-rect patches + stamp cacheado).
+  private refineMode = false;
+  private showRemovedOverlay = true;
+  private brushHardness = DEFAULT_REFINE_HARDNESS;
+  private smartTolerance = DEFAULT_SMART_TOLERANCE;
+  private refineHistory = new MaskPatchHistory(MAX_REFINE_HISTORY_ENTRIES);
+  private brushStampCanvas: HTMLCanvasElement | null = null;
+  private brushStampKey = "";
+  private preRefineCanvas: HTMLCanvasElement | null = null;
+  private strokeDirtyRect: DirtyRect | null = null;
+  private pendingDirtyRect: DirtyRect | null = null;
 
   // Camada imperativa de pintura de máscara para inpainting.
   private maskDrawCanvas: HTMLCanvasElement | null = null;
@@ -217,7 +263,7 @@ export class CanvasEngine {
   private preStrokeSnapshot: ImageData | null = null;
 
   private tool: CanvasTool = "pan";
-  private brushSizePx = 28;
+  private brushSizePx = DEFAULT_REFINE_BRUSH_SIZE_PX;
   private viewMode: CompareViewMode = "after";
   private backdropStyle: BackdropStyle = "checkerboard";
   private splitPosition = 0.5;
@@ -247,18 +293,24 @@ export class CanvasEngine {
 
   private readonly onZoomChange?: (zoomPercent: number) => void;
   private readonly onMaskStateChange?: (state: MaskHistoryState) => void;
+  private readonly onRefineStateChange?: (state: MaskRefineState) => void;
+  private readonly onSmartSelectLimit?: () => void;
 
   constructor(
     canvas: HTMLCanvasElement,
     callbacks?: {
       onZoomChange?: (zoomPercent: number) => void;
       onMaskStateChange?: (state: MaskHistoryState) => void;
+      onRefineStateChange?: (state: MaskRefineState) => void;
+      onSmartSelectLimit?: () => void;
     },
   ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.onZoomChange = callbacks?.onZoomChange;
     this.onMaskStateChange = callbacks?.onMaskStateChange;
+    this.onRefineStateChange = callbacks?.onRefineStateChange;
+    this.onSmartSelectLimit = callbacks?.onSmartSelectLimit;
     this.bindEvents();
   }
 
@@ -277,6 +329,9 @@ export class CanvasEngine {
     }
     this.replaceBitmap(bitmap);
     this.initMaskLayer(bitmap.width, bitmap.height);
+    if (this.baseMaskBitmap && this.resultLayerKind === "mask") {
+      this.initWorkingMaskFromBase();
+    }
     this.rebuildComposite();
     this.userInteracted = false;
     this.resize();
@@ -314,16 +369,19 @@ export class CanvasEngine {
       this.replaceResultRasterBitmap(null);
       this.replacePatchBitmap(null);
       this.replaceMaskBitmap(bitmap);
+      this.initWorkingMaskFromBase();
       this.rebuildComposite();
     } else if (kind === "raster") {
       this.patchPlacement = null;
       this.replaceMaskBitmap(null);
+      this.clearWorkingMask();
       this.replacePatchBitmap(null);
       this.replaceResultRasterBitmap(bitmap);
       this.compositeCanvas = null;
     } else {
       this.patchPlacement = patchPlacement ?? null;
       this.replaceMaskBitmap(null);
+      this.clearWorkingMask();
       this.replaceResultRasterBitmap(null);
       this.replacePatchBitmap(bitmap);
       this.rebuildComposite();
@@ -345,7 +403,86 @@ export class CanvasEngine {
 
   public setBrushSize(px: number): void {
     this.brushSizePx = Math.min(160, Math.max(4, Math.round(px)));
+    this.brushStampKey = "";
     this.scheduleRender();
+  }
+
+  public setRefineMode(enabled: boolean): void {
+    this.refineMode = enabled;
+    this.syncCanvasCursor();
+    this.scheduleRender();
+  }
+
+  public setBrushHardness(hardness01: number): void {
+    this.brushHardness = Math.min(
+      1,
+      Math.max(0, Number.isFinite(hardness01) ? hardness01 : DEFAULT_REFINE_HARDNESS),
+    );
+    this.brushStampKey = "";
+  }
+
+  public setShowRemovedOverlay(show: boolean): void {
+    this.showRemovedOverlay = show;
+    this.scheduleRender();
+  }
+
+  public setSmartTolerance(tolerance: number): void {
+    this.smartTolerance = Math.min(
+      MAX_SMART_TOLERANCE,
+      Math.max(MIN_SMART_TOLERANCE, Math.round(tolerance)),
+    );
+  }
+
+  public undoRefine(): void {
+    if (!this.workingMaskCtx) return;
+    const entry = this.refineHistory.undo();
+    if (!entry) return;
+    this.applyPatchData(entry.rect, entry.before);
+    this.pendingDirtyRect = unionRect(this.pendingDirtyRect, entry.rect);
+    this.notifyRefineState();
+    this.scheduleRender();
+  }
+
+  public redoRefine(): void {
+    if (!this.workingMaskCtx) return;
+    const entry = this.refineHistory.redo();
+    if (!entry) return;
+    this.applyPatchData(entry.rect, entry.after);
+    this.pendingDirtyRect = unionRect(this.pendingDirtyRect, entry.rect);
+    this.notifyRefineState();
+    this.scheduleRender();
+  }
+
+  public resetRefinedMask(): void {
+    if (!this.workingMaskCanvas || !this.workingMaskCtx || !this.baseMaskBitmap) return;
+    const { width, height } = this.workingMaskCanvas;
+    const rect: DirtyRect = { x: 0, y: 0, width, height };
+    const before = this.workingMaskCtx.getImageData(0, 0, width, height);
+
+    this.workingMaskCtx.clearRect(0, 0, width, height);
+    this.workingMaskCtx.imageSmoothingEnabled = true;
+    this.workingMaskCtx.imageSmoothingQuality = "high";
+    this.workingMaskCtx.drawImage(this.baseMaskBitmap, 0, 0, width, height);
+    this.normalizeMaskRgbToWhite(this.workingMaskCtx, width, height);
+
+    const after = this.workingMaskCtx.getImageData(0, 0, width, height);
+    this.refineHistory.push({
+      rect,
+      before: { width: before.width, height: before.height, data: before.data },
+      after: { width: after.width, height: after.height, data: after.data },
+      isReset: true,
+    });
+    this.pendingDirtyRect = null;
+    this.rebuildComposite();
+    this.notifyRefineState();
+    this.scheduleRender();
+  }
+
+  public async exportRefinedMaskBlob(): Promise<Blob | null> {
+    if (!this.workingMaskCanvas) return null;
+    return new Promise<Blob | null>((resolve) => {
+      this.workingMaskCanvas?.toBlob((b) => resolve(b), "image/png");
+    });
   }
 
   public setViewMode(mode: CompareViewMode): void {
@@ -431,6 +568,7 @@ export class CanvasEngine {
     this.patchPlacement = null;
     this.replaceBitmap(null);
     this.replaceMaskBitmap(null);
+    this.clearWorkingMask();
     this.replaceResultRasterBitmap(null);
     this.replacePatchBitmap(null);
     this.compositeCanvas = null;
@@ -506,9 +644,238 @@ export class CanvasEngine {
     this.canvas.style.cursor = "";
     this.replaceBitmap(null);
     this.replaceMaskBitmap(null);
+    this.clearWorkingMask();
     this.replaceResultRasterBitmap(null);
     this.replacePatchBitmap(null);
     this.compositeCanvas = null;
+  }
+
+  private initWorkingMaskFromBase(): void {
+    if (!this.proxyBitmap || !this.baseMaskBitmap) {
+      this.clearWorkingMask();
+      return;
+    }
+    const w = this.proxyBitmap.width;
+    const h = this.proxyBitmap.height;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(this.baseMaskBitmap, 0, 0, w, h);
+    this.normalizeMaskRgbToWhite(ctx, w, h);
+
+    this.workingMaskCanvas = c;
+    this.workingMaskCtx = ctx;
+    this.pendingDirtyRect = null;
+    this.strokeDirtyRect = null;
+    this.preRefineCanvas = null;
+    this.refineHistory.clear();
+    this.notifyRefineState();
+  }
+
+  private clearWorkingMask(): void {
+    this.workingMaskCanvas = null;
+    this.workingMaskCtx = null;
+    this.preRefineCanvas = null;
+    this.strokeDirtyRect = null;
+    this.pendingDirtyRect = null;
+    this.refineHistory.clear();
+    this.notifyRefineState();
+  }
+
+  private normalizeMaskRgbToWhite(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+  ): void {
+    const img = ctx.getImageData(0, 0, width, height);
+    const data = img.data;
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  private notifyRefineState(): void {
+    this.onRefineStateChange?.(this.refineHistory.state());
+  }
+
+  private applyPatchData(
+    rect: DirtyRect,
+    patch: { width: number; height: number; data: Uint8ClampedArray },
+  ): void {
+    if (!this.workingMaskCtx) return;
+    const img = this.workingMaskCtx.createImageData(patch.width, patch.height);
+    img.data.set(patch.data);
+    this.workingMaskCtx.putImageData(img, rect.x, rect.y);
+  }
+
+  private getOrBuildBrushStamp(mode: "restore" | "erase"): HTMLCanvasElement | null {
+    const key = `${mode}:${this.brushSizePx}:${this.brushHardness.toFixed(2)}`;
+    if (this.brushStampCanvas && this.brushStampKey === key) {
+      return this.brushStampCanvas;
+    }
+    const { size, data } = buildBrushStampRgba(this.brushSizePx, this.brushHardness, mode);
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext("2d");
+    if (!ctx) return null;
+    const img = ctx.createImageData(size, size);
+    img.data.set(data);
+    ctx.putImageData(img, 0, 0);
+    this.brushStampCanvas = c;
+    this.brushStampKey = key;
+    return c;
+  }
+
+  private drawRefineBrushSegment(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    mode: "restore" | "erase",
+  ): void {
+    if (!this.workingMaskCanvas || !this.workingMaskCtx) return;
+    const stamp = this.getOrBuildBrushStamp(mode);
+    if (!stamp) return;
+    const half = stamp.width / 2;
+    const step = Math.max(1, this.brushSizePx * 0.15);
+    const points = interpolateStrokePoints(x0, y0, x1, y1, step);
+
+    this.workingMaskCtx.save();
+    this.workingMaskCtx.globalCompositeOperation =
+      mode === "erase" ? "destination-out" : "source-over";
+    for (const pt of points) {
+      this.workingMaskCtx.drawImage(stamp, pt.x - half, pt.y - half);
+    }
+    this.workingMaskCtx.restore();
+
+    const bounds = computeStrokeBounds(
+      x0,
+      y0,
+      x1,
+      y1,
+      half,
+      this.workingMaskCanvas.width,
+      this.workingMaskCanvas.height,
+    );
+    if (bounds) {
+      this.strokeDirtyRect = unionRect(this.strokeDirtyRect, bounds);
+      this.pendingDirtyRect = unionRect(this.pendingDirtyRect, bounds);
+    }
+  }
+
+  private ensureProxyRgba(): Uint8ClampedArray | null {
+    if (this.proxyRgba) return this.proxyRgba;
+    if (!this.proxyBitmap) return null;
+    const w = this.proxyBitmap.width;
+    const h = this.proxyBitmap.height;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(this.proxyBitmap, 0, 0, w, h);
+    this.proxyRgba = ctx.getImageData(0, 0, w, h).data;
+    return this.proxyRgba;
+  }
+
+  private runSmartSelectAt(ix: number, iy: number, mode: "smart_restore" | "smart_erase"): void {
+    if (!this.workingMaskCanvas || !this.workingMaskCtx || !this.proxyBitmap) return;
+    const w = this.workingMaskCanvas.width;
+    const h = this.workingMaskCanvas.height;
+    if (ix < 0 || ix >= w || iy < 0 || iy >= h) return;
+
+    const rgba = this.ensureProxyRgba();
+    if (!rgba) return;
+
+    const result = computeSmartSelectRegion(rgba, w, h, ix, iy, {
+      tolerance: this.smartTolerance,
+    });
+    if (result.hitLimit || !result.applied || !result.rect || !result.alpha) {
+      if (result.hitLimit) {
+        this.onSmartSelectLimit?.();
+      }
+      return;
+    }
+
+    const rect = result.rect;
+    const before = this.workingMaskCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const next = this.workingMaskCtx.createImageData(rect.width, rect.height);
+    const sel = result.alpha;
+
+    for (let i = 0; i < sel.length; i += 1) {
+      const off = i * 4;
+      const oldA = before.data[off + 3] ?? 0;
+      const selA = sel[i] ?? 0;
+      const nextA =
+        mode === "smart_restore"
+          ? Math.max(oldA, selA)
+          : Math.round(oldA * (1 - selA / 255));
+      next.data[off] = 255;
+      next.data[off + 1] = 255;
+      next.data[off + 2] = 255;
+      next.data[off + 3] = nextA;
+    }
+
+    this.workingMaskCtx.putImageData(next, rect.x, rect.y);
+    this.refineHistory.push({
+      rect,
+      before: { width: before.width, height: before.height, data: before.data },
+      after: { width: next.width, height: next.height, data: next.data },
+    });
+    this.pendingDirtyRect = unionRect(this.pendingDirtyRect, rect);
+    this.notifyRefineState();
+    this.scheduleRender();
+  }
+
+  private updateCompositeRect(rect: DirtyRect): void {
+    if (!this.proxyBitmap || !this.workingMaskCanvas || !this.compositeCanvas) {
+      this.rebuildComposite();
+      return;
+    }
+    const clamped = clampRect(rect, this.compositeCanvas.width, this.compositeCanvas.height);
+    if (!clamped) return;
+    const octx = this.compositeCanvas.getContext("2d");
+    if (!octx) return;
+
+    octx.save();
+    octx.beginPath();
+    octx.rect(clamped.x, clamped.y, clamped.width, clamped.height);
+    octx.clip();
+    octx.clearRect(clamped.x, clamped.y, clamped.width, clamped.height);
+    octx.globalCompositeOperation = "source-over";
+    octx.drawImage(
+      this.proxyBitmap,
+      clamped.x,
+      clamped.y,
+      clamped.width,
+      clamped.height,
+      clamped.x,
+      clamped.y,
+      clamped.width,
+      clamped.height,
+    );
+    octx.globalCompositeOperation = "destination-in";
+    octx.drawImage(
+      this.workingMaskCanvas,
+      clamped.x,
+      clamped.y,
+      clamped.width,
+      clamped.height,
+      clamped.x,
+      clamped.y,
+      clamped.width,
+      clamped.height,
+    );
+    octx.restore();
   }
 
   private initMaskLayer(width: number, height: number): void {
@@ -561,11 +928,12 @@ export class CanvasEngine {
   private replaceBitmap(next: ImageBitmap | null): void {
     if (this.proxyBitmap) this.proxyBitmap.close();
     this.proxyBitmap = next;
+    this.proxyRgba = null;
   }
 
   private replaceMaskBitmap(next: ImageBitmap | null): void {
-    if (this.maskBitmap) this.maskBitmap.close();
-    this.maskBitmap = next;
+    if (this.baseMaskBitmap) this.baseMaskBitmap.close();
+    this.baseMaskBitmap = next;
   }
 
   private replaceResultRasterBitmap(next: ImageBitmap | null): void {
@@ -584,7 +952,7 @@ export class CanvasEngine {
       return;
     }
 
-    if (this.resultLayerKind === "mask" && this.maskBitmap) {
+    if (this.resultLayerKind === "mask" && (this.workingMaskCanvas || this.baseMaskBitmap)) {
       const offscreen = document.createElement("canvas");
       offscreen.width = this.proxyBitmap.width;
       offscreen.height = this.proxyBitmap.height;
@@ -598,7 +966,8 @@ export class CanvasEngine {
       octx.imageSmoothingQuality = "high";
       octx.drawImage(this.proxyBitmap, 0, 0);
       octx.globalCompositeOperation = "destination-in";
-      octx.drawImage(this.maskBitmap, 0, 0, offscreen.width, offscreen.height);
+      const maskSource: CanvasImageSource = this.workingMaskCanvas ?? this.baseMaskBitmap!;
+      octx.drawImage(maskSource, 0, 0, offscreen.width, offscreen.height);
       octx.globalCompositeOperation = "source-over";
       this.compositeCanvas = offscreen;
       return;
@@ -721,8 +1090,17 @@ export class CanvasEngine {
 
     if (this.activePointers.size === 2) {
       // Dois dedos: cancela traço acidental e entra em modo pinch/pan.
-      if (this.isPainting && this.preStrokeSnapshot && this.maskDrawCtx) {
-        this.maskDrawCtx.putImageData(this.preStrokeSnapshot, 0, 0);
+      if (this.isPainting) {
+        if ((this.tool === "restore" || this.tool === "erase") && this.preRefineCanvas && this.workingMaskCtx && this.workingMaskCanvas) {
+          this.workingMaskCtx.clearRect(0, 0, this.workingMaskCanvas.width, this.workingMaskCanvas.height);
+          this.workingMaskCtx.drawImage(this.preRefineCanvas, 0, 0);
+          this.preRefineCanvas = null;
+          this.strokeDirtyRect = null;
+          this.pendingDirtyRect = null;
+          this.rebuildComposite();
+        } else if (this.preStrokeSnapshot && this.maskDrawCtx) {
+          this.maskDrawCtx.putImageData(this.preStrokeSnapshot, 0, 0);
+        }
       }
       this.isPainting = false;
       this.isTouchPainting = false;
@@ -730,6 +1108,44 @@ export class CanvasEngine {
       this.isDragging = false;
       this.lastPinchDistance = this.computePinchDistance();
       this.syncCanvasCursor();
+      this.scheduleRender();
+      return;
+    }
+
+    if (
+      (this.tool === "smart_restore" || this.tool === "smart_erase") &&
+      this.workingMaskCanvas &&
+      this.proxyBitmap
+    ) {
+      const pt = this.screenToImage(event.clientX, event.clientY);
+      this.runSmartSelectAt(pt.x, pt.y, this.tool);
+      return;
+    }
+
+    if (
+      (this.tool === "restore" || this.tool === "erase") &&
+      this.workingMaskCanvas &&
+      this.workingMaskCtx &&
+      this.proxyBitmap
+    ) {
+      const pt = this.screenToImage(event.clientX, event.clientY);
+      const copy = document.createElement("canvas");
+      copy.width = this.workingMaskCanvas.width;
+      copy.height = this.workingMaskCanvas.height;
+      const cctx = copy.getContext("2d", { willReadFrequently: true });
+      if (cctx) {
+        cctx.drawImage(this.workingMaskCanvas, 0, 0);
+      }
+      this.preRefineCanvas = copy;
+      this.strokeDirtyRect = null;
+      this.isPainting = true;
+      this.isTouchPainting = event.pointerType === "touch";
+      this.activeTouchX = pt.sx;
+      this.activeTouchY = pt.sy;
+      this.lastPaintImgX = pt.x;
+      this.lastPaintImgY = pt.y;
+      this.syncCanvasCursor();
+      this.drawRefineBrushSegment(pt.x, pt.y, pt.x, pt.y, this.tool);
       this.scheduleRender();
       return;
     }
@@ -788,7 +1204,11 @@ export class CanvasEngine {
 
     if (this.isPainting) {
       const pt = this.screenToImage(event.clientX, event.clientY);
-      this.drawMaskStroke(this.lastPaintImgX, this.lastPaintImgY, pt.x, pt.y);
+      if (this.tool === "restore" || this.tool === "erase") {
+        this.drawRefineBrushSegment(this.lastPaintImgX, this.lastPaintImgY, pt.x, pt.y, this.tool);
+      } else {
+        this.drawMaskStroke(this.lastPaintImgX, this.lastPaintImgY, pt.x, pt.y);
+      }
       this.lastPaintImgX = pt.x;
       this.lastPaintImgY = pt.y;
       this.activeTouchX = pt.sx;
@@ -819,8 +1239,32 @@ export class CanvasEngine {
     if (this.isPainting) {
       this.isPainting = false;
       this.isTouchPainting = false;
-      this.preStrokeSnapshot = null;
-      this.pushMaskSnapshot();
+      if (
+        (this.tool === "restore" || this.tool === "erase") &&
+        this.preRefineCanvas &&
+        this.workingMaskCtx &&
+        this.strokeDirtyRect
+      ) {
+        const rect = this.strokeDirtyRect;
+        const pctx = this.preRefineCanvas.getContext("2d", { willReadFrequently: true });
+        if (pctx) {
+          const before = pctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+          const after = this.workingMaskCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+          this.refineHistory.push({
+            rect,
+            before: { width: before.width, height: before.height, data: before.data },
+            after: { width: after.width, height: after.height, data: after.data },
+          });
+          this.notifyRefineState();
+        }
+        this.preRefineCanvas = null;
+        this.strokeDirtyRect = null;
+      } else {
+        this.preRefineCanvas = null;
+        this.strokeDirtyRect = null;
+        this.preStrokeSnapshot = null;
+        this.pushMaskSnapshot();
+      }
       this.syncCanvasCursor();
       this.scheduleRender();
       return;
@@ -909,6 +1353,12 @@ export class CanvasEngine {
     if (!hasAfter || this.viewMode === "before") {
       ctx.drawImage(this.proxyBitmap, 0, 0, imgW, imgH);
     } else if (this.viewMode === "after" && afterDrawable) {
+      if (this.resultLayerKind === "mask" && this.refineMode && this.showRemovedOverlay) {
+        ctx.save();
+        ctx.globalAlpha = 0.24;
+        ctx.drawImage(this.proxyBitmap, 0, 0, imgW, imgH);
+        ctx.restore();
+      }
       ctx.drawImage(afterDrawable, 0, 0, imgW, imgH);
     } else if (this.viewMode === "split" && afterDrawable) {
       const splitX = imgW * this.splitPosition;
@@ -923,6 +1373,12 @@ export class CanvasEngine {
       ctx.beginPath();
       ctx.rect(splitX, 0, imgW - splitX, imgH);
       ctx.clip();
+      if (this.resultLayerKind === "mask" && this.refineMode && this.showRemovedOverlay) {
+        ctx.save();
+        ctx.globalAlpha = 0.24;
+        ctx.drawImage(this.proxyBitmap, 0, 0, imgW, imgH);
+        ctx.restore();
+      }
       ctx.drawImage(afterDrawable, 0, 0, imgW, imgH);
       ctx.restore();
 
@@ -948,10 +1404,11 @@ export class CanvasEngine {
     cx: number,
     cy: number,
     radius: number,
-    tool: "brush" | "eraser",
+    tool: "brush" | "eraser" | "restore" | "erase",
   ): void {
     ctx.save();
-    const dash = tool === "eraser" ? [5, 4] : [];
+    const isErase = tool === "eraser" || tool === "erase";
+    const dash = isErase ? [5, 4] : [];
     ctx.strokeStyle = "rgba(9, 9, 11, 0.88)";
     ctx.lineWidth = 3;
     ctx.setLineDash(dash);
@@ -965,19 +1422,38 @@ export class CanvasEngine {
     ctx.beginPath();
     ctx.arc(cx, cy, radius, 0, Math.PI * 2);
     ctx.stroke();
+
+    if (tool === "restore" && radius >= 8) {
+      ctx.setLineDash([]);
+      ctx.strokeStyle = "rgba(9, 9, 11, 0.85)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4, cy);
+      ctx.lineTo(cx + 4, cy);
+      ctx.moveTo(cx, cy - 4);
+      ctx.lineTo(cx, cy + 4);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#fafafa";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4, cy);
+      ctx.lineTo(cx + 4, cy);
+      ctx.moveTo(cx, cy - 4);
+      ctx.lineTo(cx, cy + 4);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
   private drawBrushCursor(ctx: CanvasRenderingContext2D): void {
     if (!this.isBrushCursorActive()) return;
     const radius = computeBrushPreviewRadius(this.brushSizePx, this.transform.scale);
-    this.drawBrushRing(
-      ctx,
-      this.hoverCursorX,
-      this.hoverCursorY,
-      radius,
-      this.tool === "eraser" ? "eraser" : "brush",
-    );
+    const kind =
+      this.tool === "restore" || this.tool === "erase" || this.tool === "eraser"
+        ? this.tool
+        : "brush";
+    this.drawBrushRing(ctx, this.hoverCursorX, this.hoverCursorY, radius, kind);
   }
 
   private drawTouchLoupe(ctx: CanvasRenderingContext2D): void {
@@ -1020,16 +1496,19 @@ export class CanvasEngine {
       MIN_BRUSH_CURSOR_RADIUS_PX,
       LOUPE_RADIUS - 4,
     );
-    this.drawBrushRing(
-      ctx,
-      lx,
-      ly,
-      reticleRadius,
-      this.tool === "eraser" ? "eraser" : "brush",
-    );
+    const loupeTool =
+      this.tool === "restore" || this.tool === "erase" || this.tool === "eraser"
+        ? this.tool
+        : "brush";
+    this.drawBrushRing(ctx, lx, ly, reticleRadius, loupeTool);
   }
 
   private render(): void {
+    if (this.pendingDirtyRect) {
+      const dirty = this.pendingDirtyRect;
+      this.pendingDirtyRect = null;
+      this.updateCompositeRect(dirty);
+    }
     const ctx = this.ctx;
     if (!ctx || this.viewportWidth <= 0 || this.viewportHeight <= 0) return;
 
