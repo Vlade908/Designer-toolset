@@ -1,0 +1,90 @@
+mod adapters;
+mod config;
+mod domain;
+mod error;
+mod http;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::{RwLock, Semaphore};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+use crate::adapters::{
+    queue::{
+        spawn_job_timeout_sweeper, spawn_worker_event_reconciler, InMemoryQueue, JobQueue,
+        RedisStreamQueue,
+    },
+    storage::{InMemoryStorage, ObjectStorage, S3Storage},
+};
+use crate::config::AppConfig;
+use crate::domain::ledger::QuotaLedger;
+use crate::http::{build_router, AppState};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = dotenvy::dotenv();
+
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_subscriber::fmt::layer().json())
+        .init();
+
+    let config = Arc::new(AppConfig::from_env()?);
+    let ledger = Arc::new(QuotaLedger::new(config.tiers.clone()));
+    let assets = Arc::new(RwLock::new(HashMap::new()));
+    let jobs = Arc::new(RwLock::new(HashMap::new()));
+
+    let storage: Arc<dyn ObjectStorage> = if config.storage_backend.eq_ignore_ascii_case("memory") {
+        Arc::new(InMemoryStorage::default())
+    } else {
+        Arc::new(S3Storage::new(
+            config.s3_endpoint.clone(),
+            config.s3_bucket.clone(),
+            config.s3_region.clone(),
+            config.s3_access_key.clone(),
+            config.s3_secret_key.clone(),
+        )?)
+    };
+
+    let queue: Arc<dyn JobQueue> = if config.queue_backend.eq_ignore_ascii_case("memory") {
+        Arc::new(InMemoryQueue::default())
+    } else {
+        let redis_queue = Arc::new(RedisStreamQueue::new(
+            &config.redis_url,
+            config.sse_replay_max_events,
+            config.asset_ttl_seconds,
+        )?);
+        let q_dyn: Arc<dyn JobQueue> = redis_queue.clone();
+        spawn_worker_event_reconciler(
+            redis_queue.client().clone(),
+            Arc::clone(&jobs),
+            Arc::clone(&assets),
+            Arc::clone(&ledger),
+            Arc::clone(&q_dyn),
+        );
+        spawn_job_timeout_sweeper(
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            q_dyn,
+            config.job_timeout_seconds,
+        );
+        redis_queue
+    };
+
+    let state = AppState {
+        config: Arc::clone(&config),
+        ledger,
+        storage,
+        queue,
+        assets,
+        jobs,
+        sanitizer_semaphore: Arc::new(Semaphore::new(config.sanitizer_max_concurrency)),
+    };
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(config.http_bind).await?;
+    tracing::info!(bind = %config.http_bind, env = %config.app_env, "gdet-gateway iniciado");
+    axum::serve(listener, app).await?;
+    Ok(())
+}

@@ -6,7 +6,7 @@
 
 ## 1. Regras de Arquitetura e Contratos
 
-- **R-ARCH-01 (Separação de Responsabilidades):** `services/gateway` (Rust) é o único ponto público de entrada para API, autenticação, cotas, validação/sanitização de imagem, storage efêmero, fila e SSE. `services/inference-worker` (Python) não expõe portas HTTP públicas e não conversa diretamente com o navegador.
+- **R-ARCH-01 (Separação de Responsabilidades):** `apps/gateway-rust` (Rust) é o único ponto público de entrada para API, autenticação, cotas, validação/sanitização de imagem, storage efêmero, fila e SSE. `apps/worker-python` (Python) não expõe portas HTTP públicas e não conversa diretamente com o navegador.
 - **R-ARCH-02 (Zero Mutação Destrutiva):** Toda operação de IA deve produzir um novo artefato/camada imutável no `Document` (`schemaVersion: "1.0"`). É proibido sobrescrever o `assetId` da imagem original.
 - **R-ARCH-03 (Coordenadas Normalizadas):** Máscaras e ROIs enviados do frontend para o gateway devem usar espaço normalizado `[0.0, 1.0]`. O servidor converte para pixels na resolução original. Nunca assuma que a resolução do proxy do canvas é a resolução final.
 - **R-ARCH-04 (Contratos Versionados):** Todas as rotas HTTP vivem sob `/api/v1`. Alterações incompatíveis exigem nova versão de rota (`/api/v2`) ou campo opcional retrocompatível + atualização de `docs/ARCHITECTURE.md` e `ADR`.
@@ -15,7 +15,7 @@
 
 ---
 
-## 2. Regras para Rust (`services/gateway`)
+## 2. Regras para Rust (`apps/gateway-rust`)
 
 - **R-RUST-01 (Segurança de Memória e Erros):** Proibido `unwrap()`, `expect()` ou `panic!()` em caminhos de requisição HTTP/fila. Use `Result` tipado com `thiserror` nas fronteiras de domínio e `anyhow` apenas no bootstrap/binário.
 - **R-RUST-02 (Qualidade Estática):** Todo código deve passar em `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (habilitando lints `pedantic` selecionados sem desabilitar verificações de overflow/cast).
@@ -27,7 +27,7 @@
 
 ---
 
-## 3. Regras para Python (`services/inference-worker`)
+## 3. Regras para Python (`apps/worker-python`)
 
 - **R-PY-01 (Isolamento Estrito):** O worker executa como usuário não-root, *rootfs* read-only (exceto diretório temporário em RAM/tmpfs com limite), sem porta pública e com **egress de rede ZERO**.
 - **R-PY-02 (Nunca Ler Upload Bruto):** O worker lê exclusivamente o artefato já sanitizado pelo Rust Gateway no storage efêmero.

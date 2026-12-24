@@ -14,7 +14,7 @@ flowchart LR
         LG["WebGPU Runtime (Fase 4 opcional + OPFS)"]
     end
 
-    subgraph Edge["Rust Gateway (services/gateway)"]
+    subgraph Edge["Rust Gateway (apps/gateway-rust)"]
         GW["Axum + Tokio + Tower"]
         AUTH["Auth / Sessão + Entitlements"]
         LEDGER["Ledger Atômico de Cotas"]
@@ -214,8 +214,9 @@ Retorna as permissões e limites reais parametrizados pelo backend (zero hardcod
 
 *(Para `upscale`: `params: { scaleFactor: 2 | 4, model: "real_esrgan_x4plus" | "swinir" }`. Para `remove_bg`: `params: { outputMode: "alpha_mask" | "rgba_cutout", model: "birefnet" }`. Para `inpaint`, `ownershipAttestation: true` é obrigatório — caso ausente ou `false`, retorna `422 Unprocessable Entity`.)*
 
-### 4.4 `GET /api/v1/jobs/{jobId}`
-Usado para hidratação após recarga, troca de aba ou bloqueio de tela em dispositivos móveis. Retorna estado atual, progresso (`0..100`), `ledgerState` (`reserved` | `committed` | `refunded`), erro (se houver) e `result` (quando concluído).
+### 4.4 `GET /api/v1/jobs/{jobId}` e `DELETE /api/v1/jobs/{jobId}`
+- `GET`: Usado para hidratação após recarga, troca de aba ou bloqueio de tela em dispositivos móveis. Retorna estado atual, progresso (`0..100`), `ledgerState` (`reserved` | `committed` | `refunded`), erro (se houver) e `result` (quando concluído).
+- `DELETE`: Solicita cancelamento do job (sinaliza `job:cancel:{jobId}` no Redis), interrompe o worker quando ativo e dispara estorno automático idempotente (`reserved -> refunded`) emitindo `job.cancelled`.
 
 ### 4.5 `GET /api/v1/jobs/{jobId}/events` (SSE)
 - Suporta reconexão via header `Last-Event-ID`.

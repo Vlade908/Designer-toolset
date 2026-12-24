@@ -14,7 +14,7 @@ Pull Requests comuns **não** devem depender de GPUs em nuvem, downloads de peso
 
 ## 2. Pirâmide de Testes por Camada
 
-### 2.1 Rust Gateway (`services/gateway`)
+### 2.1 Rust Gateway (`apps/gateway-rust`)
 | Tipo | Escopo Principal | Ferramenta |
 | :--- | :--- | :--- |
 | **Unitários** | Validador de *magic bytes*, cálculo `checked_mul` de dimensões, mapeamento de erros, serialização `Document`/`Layer`, máquina de estados do ledger, parser de configuração de tiers. | `cargo test` |
@@ -23,7 +23,7 @@ Pull Requests comuns **não** devem depender de GPUs em nuvem, downloads de peso
 | **Segurança / Negativos** | Anti-IDOR (`owner_subject` divergente retorna `404`), `inpaint` sem `ownershipAttestation` retorna `422`, image bombs/polyglots/truncados retornam `413`/`415`/`422`, verificação de remoção completa de EXIF/GPS. | `cargo test` + corpus sintético |
 | **Fuzzing** | Parser de header e sanitizador de imagem contra entradas arbitrárias. | `cargo-fuzz` (noturno) |
 
-### 2.2 Python Inference Worker (`services/inference-worker`)
+### 2.2 Python Inference Worker (`apps/worker-python`)
 | Tipo | Escopo Principal | Onde Roda |
 | :--- | :--- | :--- |
 | **Unitários & Matemática** | Cálculo de grade de *tiling* (`512px`, overlap `32px`), curva de *feathering*, projeção de ROI normalizado (`0..1`) para pixels originais, alinhamento múltiplo de 8 do `LaMa` e clamp de bordas. | CI padrão (CPU) |
@@ -49,9 +49,9 @@ Pull Requests comuns **não** devem depender de GPUs em nuvem, downloads de peso
 
 | Área | Meta Mínima | Regra |
 | :--- | :--- | :--- |
-| `services/gateway` (validador de imagem, ledger, scheduler, auth/IDOR) | **>= 85%** de cobertura de linhas | Bloqueante para módulos críticos |
-| `services/gateway` (geral) | **>= 75%** | Tendência não regressiva |
-| `services/inference-worker` (tiling, ROI, contratos, erro/OOM) | **>= 80%** (em CPU/stub) | Bloqueante |
+| `apps/gateway-rust` (validador de imagem, ledger, scheduler, auth/IDOR) | **>= 85%** de cobertura de linhas | Bloqueante para módulos críticos |
+| `apps/gateway-rust` (geral) | **>= 75%** | Tendência não regressiva |
+| `apps/worker-python` (tiling, ROI, contratos, erro/OOM) | **>= 80%** (em CPU/stub) | Bloqueante |
 | `apps/web` (`canvas/`, `document/`, `runtime/`, `api/`) | **>= 80%** | Bloqueante |
 | `apps/web` (E2E fluxos críticos desktop + mobile) | **100%** dos 3 fluxos MVP + descarte | Bloqueante em `main` / pré-release |
 

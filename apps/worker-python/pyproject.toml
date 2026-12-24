@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gdet-worker"
+version = "0.1.0"
+description = "Worker isolado de inferência do Graphic Designer Essential Tools (stub CPU e BiRefNet ONNX FP16 MIT)."
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.9,<3",
+  "redis>=5.2,<6",
+  "boto3>=1.35,<2",
+  "pillow>=11.0,<12",
+]
+
+[project.optional-dependencies]
+birefnet-gpu = [
+  "numpy>=2.0,<3",
+  "onnxruntime-gpu>=1.26,<2",
+  "nvidia-cuda-runtime>=13.0,<14",
+  "nvidia-cublas>=13.0,<14",
+  "nvidia-cudnn-cu13>=9.0,<10",
+  "nvidia-cufft>=12.0,<13",
+  "nvidia-curand>=10.0,<11",
+  "nvidia-cuda-nvrtc>=13.0,<14",
+]
+birefnet-cpu = [
+  "numpy>=2.0,<3",
+  "onnxruntime>=1.20,<2",
+]
+dev = [
+  "pytest>=8.3,<9",
+  "ruff>=0.8,<1",
+  "mypy>=1.13,<2",
+  "types-redis>=4.6",
+  "numpy>=2.0,<3",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "PIL.*", "onnxruntime.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

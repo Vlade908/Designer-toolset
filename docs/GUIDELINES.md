@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Convenções para Rust (`services/gateway`)
+## 1. Convenções para Rust (`apps/gateway-rust`)
 
 - **Estrutura Modular:** Separar claramente `domain/` (entidades, ledger, schema, erros), `ports/` (traits de storage, fila, repositório, relógio), `adapters/` (S3/MinIO, Redis Streams, PostgreSQL, decoder/encoder de imagem) e `http/` (rotas Axum, extratores, SSE, middleware).
 - **Tratamento de Erros:** Use `thiserror` para erros de domínio mapeáveis para HTTP (`400`, `402`, `403`, `404`, `413`, `415`, `422`, `429`, `500`, `503`). `unwrap()`, `expect()` e `panic!()` são proibidos fora de testes e inicialização de constantes validadas.
@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Convenções para Python (`services/inference-worker`)
+## 2. Convenções para Python (`apps/worker-python`)
 
 - **Escopo Estrito:** Apenas orquestração de fila interna, carregamento/verificação de pesos, pré/pós-processamento de tensores e inferência dos modelos. Nenhuma regra de negócio, cobrança ou validação de usuário.
 - **Tipagem e Estilo:** Python 3.11+, `ruff check`, `ruff format --check` e `mypy --strict` nas interfaces de contrato/jobs. Modelos de mensagem validados com Pydantic v2.

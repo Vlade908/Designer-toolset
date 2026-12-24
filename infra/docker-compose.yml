@@ -1,0 +1,195 @@
+name: gdet-local
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    networks:
+      - gdet-internal
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+    volumes:
+      - s3-data:/data
+    networks:
+      - gdet-internal
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "sh", "-ec", "curl --fail http://127.0.0.1:9000/health/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  s3-init:
+    build:
+      context: ../apps/worker-python
+      dockerfile: Dockerfile
+    depends_on:
+      s3:
+        condition: service_started
+    environment:
+      S3_ENDPOINT: http://s3:9000
+      S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    networks:
+      - gdet-internal
+    entrypoint:
+      - python
+      - -c
+      - |
+        import os, sys, time, boto3
+        from botocore.exceptions import ClientError, EndpointConnectionError
+        endpoint = os.environ["S3_ENDPOINT"]
+        bucket = os.environ["S3_BUCKET"]
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+            aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+            region_name=os.environ["S3_REGION"],
+        )
+        for attempt in range(30):
+            try:
+                s3.list_buckets()
+                break
+            except (EndpointConnectionError, ClientError):
+                time.sleep(1)
+        else:
+            print("s3-init: timeout aguardando storage S3", file=sys.stderr)
+            sys.exit(1)
+        try:
+            s3.head_bucket(Bucket=bucket)
+        except ClientError:
+            s3.create_bucket(Bucket=bucket)
+        # Nota: lifecycle S3 opera em granularidade de dias; o TTL exato de 30 min (1800s)
+        # é aplicado ativamente pelo sweeper do gateway-rust usando expiresAt.
+        try:
+            s3.put_bucket_lifecycle_configuration(
+                Bucket=bucket,
+                LifecycleConfiguration={
+                    "Rules": [{
+                        "ID": "gdet-ephemeral-fallback",
+                        "Filter": {"Prefix": ""},
+                        "Status": "Enabled",
+                        "Expiration": {"Days": 1},
+                    }]
+                },
+            )
+        except Exception as exc:
+            print(f"s3-init: lifecycle fallback nao aplicado ({type(exc).__name__})")
+        print(f"s3-init: bucket privado '{bucket}' pronto.")
+    restart: "no"
+
+  gateway-rust:
+    build:
+      context: ../apps/gateway-rust
+      dockerfile: Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      HTTP_BIND: 0.0.0.0:8080
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+      TIERS_CONFIG_PATH: /etc/gdet/tiers.json
+      STORAGE_BACKEND: s3
+      S3_ENDPOINT: http://s3:9000
+      S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      ASSET_TTL_SECONDS: ${ASSET_TTL_SECONDS:-1800}
+      QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379
+      SANITIZER_MAX_CONCURRENCY: ${SANITIZER_MAX_CONCURRENCY:-4}
+      PROXY_MAX_EDGE_DESKTOP: ${PROXY_MAX_EDGE_DESKTOP:-2048}
+      PROXY_MAX_EDGE_MOBILE: ${PROXY_MAX_EDGE_MOBILE:-1280}
+    volumes:
+      - ./config/tiers.local.json:/etc/gdet/tiers.json:ro
+    networks:
+      - gdet-internal
+      - gdet-edge
+    ports:
+      - "8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker-python:
+    build:
+      context: ../apps/worker-python
+      dockerfile: Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      WORKER_ENGINE: stub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://s3:9000
+      S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      WFQ_PRIORITY_WEIGHT: ${WFQ_PRIORITY_WEIGHT:-4}
+      WFQ_STANDARD_WEIGHT: ${WFQ_STANDARD_WEIGHT:-1}
+      STUB_STEP_DELAY_MS: ${STUB_STEP_DELAY_MS:-400}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    # Rede estritamente interna (internal: true): egress de rede ZERO para o worker Python.
+    networks:
+      - gdet-internal
+
+networks:
+  gdet-internal:
+    internal: true
+  gdet-edge:
+    driver: bridge
+
+volumes:
+  s3-data:

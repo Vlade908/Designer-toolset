@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gdet.local/schemas/job-message.schema.json",
+  "title": "GDET Queue Job Message & Worker Events",
+  "description": "Contrato de mensagens trafegadas em jobs:priority / jobs:standard no Redis Streams.",
+  "$defs": {
+    "NormalizedRoi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y": { "type": "number", "minimum": 0, "maximum": 1 },
+        "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "height": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+      }
+    },
+    "JobMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobId",
+        "ownerSubject",
+        "queueLane",
+        "ledgerEntryId",
+        "operation",
+        "executionMode",
+        "sourceObjectKey",
+        "sourceWidth",
+        "sourceHeight",
+        "params",
+        "createdAt",
+        "expiresAt"
+      ],
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1 },
+        "ownerSubject": { "type": "string", "minLength": 1 },
+        "queueLane": { "type": "string", "enum": ["priority", "standard"] },
+        "ledgerEntryId": { "type": "string", "minLength": 1 },
+        "operation": {
+          "type": "string",
+          "enum": ["remove_bg", "upscale", "inpaint"]
+        },
+        "executionMode": {
+          "type": "string",
+          "enum": ["server", "local_webgpu", "auto"]
+        },
+        "sourceObjectKey": { "type": "string", "minLength": 1 },
+        "sourceWidth": { "type": "integer", "minimum": 1 },
+        "sourceHeight": { "type": "integer", "minimum": 1 },
+        "maskObjectKey": { "type": ["string", "null"] },
+        "normalizedRoi": {
+          "oneOf": [{ "$ref": "#/$defs/NormalizedRoi" }, { "type": "null" }]
+        },
+        "params": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "JobEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jobId", "event", "stage", "percent", "timestamp"],
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1 },
+        "event": {
+          "type": "string",
+          "enum": [
+            "job.queued",
+            "job.started",
+            "job.progress",
+            "job.completed",
+            "job.failed",
+            "job.cancelled"
+          ]
+        },
+        "stage": { "type": "string", "minLength": 1 },
+        "percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "ledgerState": {
+          "type": "string",
+          "enum": ["reserved", "committed", "refunded"]
+        },
+        "errorCode": { "type": "string" },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "layerType",
+            "assetId",
+            "objectKey",
+            "mimeType",
+            "sha256",
+            "offset",
+            "boundingBox",
+            "provenance"
+          ],
+          "properties": {
+            "layerType": { "type": "string", "enum": ["raster", "mask", "patch"] },
+            "assetId": { "type": "string", "minLength": 1 },
+            "objectKey": { "type": "string", "minLength": 1 },
+            "mimeType": { "type": "string", "enum": ["image/png", "image/webp"] },
+            "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+            "offset": {
+              "type": "object",
+              "required": ["x", "y"],
+              "properties": {
+                "x": { "type": "integer", "minimum": 0 },
+                "y": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "boundingBox": {
+              "type": "object",
+              "required": ["width", "height"],
+              "properties": {
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "provenance": {
+              "type": "object",
+              "required": ["model", "modelVersion", "executionMode"],
+              "properties": {
+                "model": { "type": "string" },
+                "modelVersion": { "type": "string" },
+                "executionMode": { "type": "string", "enum": ["server", "local_webgpu"] }
+              }
+            }
+          }
+        },
+        "timestamp": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/JobMessage" },
+    { "$ref": "#/$defs/JobEvent" }
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gdet.local/schemas/document.schema.json",
+  "title": "GDET Immutable Layered Document",
+  "description": "Schema imutável de documento baseado em camadas preparado para evolução estilo Photoshop online (ADR-0003).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "canvas",
+    "activeLayerId",
+    "historyCursor",
+    "assets",
+    "layers"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "canvas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "colorSpace", "dpi"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "colorSpace": { "type": "string", "enum": ["srgb"] },
+        "dpi": { "type": "integer", "minimum": 1, "default": 72 }
+      }
+    },
+    "activeLayerId": {
+      "type": ["string", "null"]
+    },
+    "historyCursor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/AssetRef" }
+    },
+    "layers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Layer" }
+    }
+  },
+  "$defs": {
+    "AffineTransform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["a", "b", "c", "d", "tx", "ty"],
+      "properties": {
+        "a": { "type": "number" },
+        "b": { "type": "number" },
+        "c": { "type": "number" },
+        "d": { "type": "number" },
+        "tx": { "type": "number" },
+        "ty": { "type": "number" }
+      }
+    },
+    "Offset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BoundingBox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jobId", "model", "modelVersion", "executionMode"],
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "modelVersion": { "type": "string", "minLength": 1 },
+        "executionMode": {
+          "type": "string",
+          "enum": ["server", "local_webgpu", "auto"]
+        }
+      }
+    },
+    "AssetRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "mimeType", "width", "height", "sha256", "storage"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/png", "image/webp", "image/jpeg"]
+        },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "storage": {
+          "type": "string",
+          "enum": ["ephemeral_remote", "local_opfs", "memory"]
+        },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "name",
+        "visible",
+        "locked",
+        "opacity",
+        "blendMode",
+        "transform",
+        "offset",
+        "boundingBox",
+        "assetId"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": {
+          "type": "string",
+          "enum": ["raster", "mask", "patch", "text", "adjustment"]
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "visible": { "type": "boolean" },
+        "locked": { "type": "boolean" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blendMode": {
+          "type": "string",
+          "enum": ["normal", "multiply", "screen", "overlay", "soft_light"]
+        },
+        "transform": { "$ref": "#/$defs/AffineTransform" },
+        "offset": { "$ref": "#/$defs/Offset" },
+        "boundingBox": { "$ref": "#/$defs/BoundingBox" },
+        "assetId": { "type": "string", "minLength": 1 },
+        "maskLayerId": { "type": "string", "minLength": 1 },
+        "provenance": { "$ref": "#/$defs/Provenance" }
+      }
+    }
+  }
+}

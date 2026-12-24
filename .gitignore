@@ -24,7 +24,7 @@ credentials.json
 service-account*.json
 
 # ------------------------------------------------------------------------------
-# Rust (services/gateway)
+# Rust (apps/gateway-rust)
 # ------------------------------------------------------------------------------
 /target/
 **/target/
@@ -35,7 +35,7 @@ fuzz/artifacts/
 fuzz/corpus/
 
 # ------------------------------------------------------------------------------
-# Python (services/inference-worker)
+# Python (apps/worker-python)
 # ------------------------------------------------------------------------------
 __pycache__/
 *.py[cod]

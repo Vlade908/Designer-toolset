@@ -1,0 +1,41 @@
+# Override opcional para rodar o worker Python com GPU NVIDIA (BiRefNet + Real-ESRGAN + LaMa LRU-1).
+# Uso:
+#   python infra/scripts/fetch_models.py all
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml up --build
+
+services:
+  worker-python:
+    build:
+      context: ../apps/worker-python
+      dockerfile: Dockerfile.gpu
+    environment:
+      WORKER_ENGINE: ${WORKER_ENGINE:-gpu}
+      BIREFNET_MODEL_PATH: /models/birefnet/model_fp16.onnx
+      BIREFNET_MANIFEST_PATH: /models/manifest.sha256.json
+      BIREFNET_DEVICE: ${BIREFNET_DEVICE:-auto}
+      REALESRGAN_MODEL_PATH: /models/realesrgan/realesrgan_x4plus_fp16.onnx
+      REALESRGAN_DEVICE: ${REALESRGAN_DEVICE:-auto}
+      UPSCALE_TILE_SIZE: ${UPSCALE_TILE_SIZE:-256}
+      UPSCALE_TILE_OVERLAP: ${UPSCALE_TILE_OVERLAP:-32}
+      LAMA_MODEL_PATH: /models/lama/lama_fp32.onnx
+      LAMA_DEVICE: ${LAMA_DEVICE:-auto}
+      INPAINT_ROI_PADDING_PX: ${INPAINT_ROI_PADDING_PX:-128}
+      INPAINT_FEATHER_PX: ${INPAINT_FEATHER_PX:-8}
+      ORT_CUDA_MEM_LIMIT_MB: ${ORT_CUDA_MEM_LIMIT_MB:-5632}
+    volumes:
+      - ../models/weights:/models:ro
+    user: "10001:10001"
+    read_only: true
+    # cap_drop ([ALL]) e security_opt ([no-new-privileges:true]) são herdados de infra/docker-compose.yml.
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    # Mantém rede estritamente interna (internal: true): egress de rede ZERO.
+    networks:
+      - gdet-internal
