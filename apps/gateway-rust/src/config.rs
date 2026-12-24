@@ -54,6 +54,10 @@ impl QueueLane {
     }
 }
 
+fn default_max_inpaint_coverage() -> u8 {
+    35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TierPolicy {
@@ -62,6 +66,8 @@ pub struct TierPolicy {
     pub max_upload_bytes: usize,
     pub max_input_megapixels: u32,
     pub max_upscale_output_megapixels: u32,
+    #[serde(default = "default_max_inpaint_coverage")]
+    pub max_inpaint_mask_coverage_percent: u8,
     pub allowed_upscale_factors: Vec<u8>,
     pub max_concurrent_jobs: u64,
     pub queue_lane: QueueLane,

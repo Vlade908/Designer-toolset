@@ -25,6 +25,7 @@ class ManagedInferenceEngine(Protocol):
         *,
         on_progress: Any,
         is_cancelled: Any,
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput: ...
 
 
@@ -90,6 +91,7 @@ class MultiModelRouter:
         *,
         on_progress: Any,
         is_cancelled: Any,
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput:
         engine = self._acquire(job.operation)
         return engine.run(
@@ -97,4 +99,5 @@ class MultiModelRouter:
             sanitized_source_bytes,
             on_progress=on_progress,
             is_cancelled=is_cancelled,
+            mask_bytes=mask_bytes,
         )

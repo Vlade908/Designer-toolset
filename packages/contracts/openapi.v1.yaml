@@ -107,6 +107,29 @@ paths:
         "404":
           $ref: "#/components/responses/ErrorResponse"
 
+  /api/v1/assets/{assetId}/composite:
+    get:
+      summary: Compõe camada patch (inpainting) sobre a imagem original em resolução completa
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+        - name: patchAssetId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: offsetX
+          in: query
+          required: true
+          schema: { type: integer, minimum: 0 }
+        - name: offsetY
+          in: query
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: PNG recomposto em resolução original
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
   /api/v1/assets/{assetId}/export:
     get:
       summary: Exporta PNG transparente em resolução original aplicando a máscara alpha no servidor

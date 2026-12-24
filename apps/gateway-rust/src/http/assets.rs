@@ -10,7 +10,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::domain::models::{AssetRecord, AssetUploadResponse};
-use crate::domain::sanitizer::{apply_alpha_mask_png, downscale_png_proxy, sanitize_image};
+use crate::domain::sanitizer::{
+    apply_alpha_mask_png, compose_patch_png, downscale_png_proxy, sanitize_image,
+};
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
 
@@ -382,6 +384,90 @@ pub async fn export_transparent_png(
             (
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment; filename=\"gdet-cutout.png\""),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from(composed),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositeQuery {
+    pub patch_asset_id: String,
+    pub offset_x: u32,
+    pub offset_y: u32,
+}
+
+/// Compõe uma camada `patch` (inpainting) sobre a imagem fonte em resolução original
+/// no servidor (seguro para celulares e mantém 100% da nitidez fora da máscara).
+pub async fn export_patch_composite_png(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(asset_id): Path<String>,
+    Query(query): Query<CompositeQuery>,
+) -> Result<Response, AppError> {
+    let identity = resolve_identity(&headers, &state.config);
+    let now = Utc::now();
+
+    let (source_rec, patch_rec) = {
+        let guard = state.assets.read().await;
+        let src = guard.get(&asset_id).cloned();
+        let ptc = guard.get(&query.patch_asset_id).cloned();
+        (src, ptc)
+    };
+
+    let source = source_rec
+        .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "ASSET_NOT_FOUND",
+                "errors.asset.notFound",
+                "imagem fonte não encontrada",
+            )
+        })?;
+    let patch = patch_rec
+        .filter(|r| r.owner_subject == identity.subject && r.expires_at >= now)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "PATCH_ASSET_NOT_FOUND",
+                "errors.asset.notFound",
+                "camada patch não encontrada",
+            )
+        })?;
+
+    let source_bytes = state.storage.get_object(&source.object_key).await?;
+    let patch_bytes = state.storage.get_object(&patch.object_key).await?;
+    let ox = query.offset_x;
+    let oy = query.offset_y;
+
+    let _permit = state
+        .sanitizer_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::unavailable("processador de imagem sobrecarregado"))?;
+
+    let composed =
+        tokio::task::spawn_blocking(move || compose_patch_png(&source_bytes, &patch_bytes, ox, oy))
+            .await
+            .map_err(|err| AppError::internal(format!("falha ao compor patch: {err}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"gdet-cleaned.png\""),
             ),
             (
                 header::CACHE_CONTROL,

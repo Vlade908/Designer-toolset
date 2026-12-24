@@ -12,6 +12,7 @@ import {
   getAssetProxyUrl,
   getAssetUrl,
   getJob,
+  getPatchCompositeExportUrl,
   getTransparentExportUrl,
   type JobEventMessage,
   type JobResult,
@@ -26,8 +27,10 @@ import {
   saveActiveResult,
   subscribeJobEvents,
   uploadAsset,
+  uploadMaskBlob,
 } from "./api/client";
-import { CanvasStage } from "./components/CanvasStage";
+import type { MaskHistoryState } from "./canvas/CanvasEngine";
+import { CanvasStage, type CanvasStageHandle } from "./components/CanvasStage";
 import { errorMessageFromKey, messages } from "./i18n";
 
 type Theme = "dark" | "light";
@@ -64,6 +67,12 @@ export function App() {
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
   const [activeResult, setActiveResult] = useState<JobResult | null>(null);
+  const [maskState, setMaskState] = useState<MaskHistoryState>({
+    hasMask: false,
+    canUndo: false,
+    canRedo: false,
+  });
+  const stageRef = useRef<CanvasStageHandle | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -108,7 +117,9 @@ export function App() {
           if (
             ev.event === "job.completed" &&
             ev.result &&
-            (ev.result.layerType === "mask" || ev.result.layerType === "raster")
+            (ev.result.layerType === "mask" ||
+              ev.result.layerType === "raster" ||
+              ev.result.layerType === "patch")
           ) {
             setActiveResult(ev.result);
             saveActiveResult(ev.result);
@@ -135,7 +146,9 @@ export function App() {
     const persistedResult = loadActiveResult();
     if (
       persistedResult &&
-      (persistedResult.layerType === "mask" || persistedResult.layerType === "raster")
+      (persistedResult.layerType === "mask" ||
+        persistedResult.layerType === "raster" ||
+        persistedResult.layerType === "patch")
     ) {
       setActiveResult(persistedResult);
     }
@@ -156,7 +169,9 @@ export function App() {
           });
           if (
             data.result &&
-            (data.result.layerType === "mask" || data.result.layerType === "raster")
+            (data.result.layerType === "mask" ||
+              data.result.layerType === "raster" ||
+              data.result.layerType === "patch")
           ) {
             setActiveResult(data.result);
             saveActiveResult(data.result);
@@ -231,12 +246,26 @@ export function App() {
     setErrorText(null);
     setNotice(null);
     try {
+      let maskAssetId: string | undefined;
+      let normalizedRoi: { x: number; y: number; width: number; height: number } | undefined;
+
+      if (operation === "inpaint") {
+        const exported = await stageRef.current?.exportMask();
+        if (!exported) {
+          setErrorText(messages.errors["errors.job.emptyInpaintMask"]);
+          return;
+        }
+        const uploadedMask = await uploadMaskBlob(exported.blob);
+        maskAssetId = uploadedMask.assetId;
+        normalizedRoi = exported.roi;
+      }
+
       const created = await createJob({
         operation,
         executionMode: "auto",
         sourceAssetId: asset.assetId,
-        normalizedRoi:
-          operation === "inpaint" ? { x: 0.25, y: 0.25, width: 0.25, height: 0.25 } : undefined,
+        maskAssetId,
+        normalizedRoi,
         params: {
           scaleFactor: operation === "upscale" ? scaleFactor : undefined,
           simulateFailure,
@@ -299,20 +328,34 @@ export function App() {
   const canRun =
     Boolean(asset) &&
     !uploading &&
-    (operation !== "inpaint" || ownershipAttestation) &&
+    (operation !== "inpaint" || (ownershipAttestation && maskState.hasMask)) &&
     (operation !== "upscale" || !upscaleEstimate?.exceedsTier) &&
     (!job || isTerminal(job.status));
 
   const stageResultUrl = activeResult
-    ? activeResult.layerType === "mask"
+    ? activeResult.layerType === "mask" || activeResult.layerType === "patch"
       ? getAssetUrl(activeResult.assetId)
       : activeResult.layerType === "raster"
         ? getAssetProxyUrl(activeResult.assetId, 1600)
         : null
     : null;
   const stageResultKind =
-    activeResult && (activeResult.layerType === "mask" || activeResult.layerType === "raster")
+    activeResult &&
+    (activeResult.layerType === "mask" ||
+      activeResult.layerType === "raster" ||
+      activeResult.layerType === "patch")
       ? activeResult.layerType
+      : null;
+  const stagePatchPlacement =
+    asset && activeResult && activeResult.layerType === "patch"
+      ? {
+          offsetX: activeResult.offset.x,
+          offsetY: activeResult.offset.y,
+          width: activeResult.boundingBox.width,
+          height: activeResult.boundingBox.height,
+          originalWidth: asset.width,
+          originalHeight: asset.height,
+        }
       : null;
 
   return (
@@ -521,18 +564,23 @@ export function App() {
             )}
 
             {operation === "inpaint" && (
-              <label className="mt-3 flex items-start gap-2 rounded border p-2.5 text-[11px]" style={{ borderColor: "var(--border-strong)" }}>
-                <input
-                  type="checkbox"
-                  checked={ownershipAttestation}
-                  onChange={(e) => setOwnershipAttestation(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <span>
-                  {messages.operations.ownershipLabel}{" "}
-                  <strong style={{ color: "var(--text-secondary)" }}>{messages.operations.ownershipHint}</strong>
-                </span>
-              </label>
+              <div className="mt-3 flex flex-col gap-2">
+                <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {messages.mask.hint}
+                </p>
+                <label className="flex items-start gap-2 rounded border p-2.5 text-[11px]" style={{ borderColor: "var(--border-strong)" }}>
+                  <input
+                    type="checkbox"
+                    checked={ownershipAttestation}
+                    onChange={(e) => setOwnershipAttestation(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    {messages.operations.ownershipLabel}{" "}
+                    <strong style={{ color: "var(--text-secondary)" }}>{messages.operations.ownershipHint}</strong>
+                  </span>
+                </label>
+              </div>
             )}
 
             <label className="mt-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -634,6 +682,26 @@ export function App() {
                     <p style={{ color: "var(--text-secondary)" }}>
                       {job.result.boundingBox.width}×{job.result.boundingBox.height} @ ({job.result.offset.x}, {job.result.offset.y})
                     </p>
+                    {asset && job.result.layerType === "patch" && (
+                      <div className="mt-1 flex flex-col gap-1.5 font-sans">
+                        <a
+                          href={getPatchCompositeExportUrl(
+                            asset.assetId,
+                            job.result.assetId,
+                            job.result.offset.x,
+                            job.result.offset.y,
+                          )}
+                          download="gdet-cleaned.png"
+                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                          style={{
+                            backgroundColor: "var(--accent-bg)",
+                            color: "var(--accent-fg)",
+                          }}
+                        >
+                          {messages.job.downloadCleaned}
+                        </a>
+                      </div>
+                    )}
                     {asset && job.result.layerType === "raster" && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
                         <a
@@ -694,9 +762,13 @@ export function App() {
         </aside>
 
         <CanvasStage
+          ref={stageRef}
           proxyUrl={asset?.proxyUrl ?? null}
           resultUrl={stageResultUrl}
           resultLayerKind={stageResultKind}
+          patchPlacement={stagePatchPlacement}
+          inpaintMode={operation === "inpaint"}
+          onMaskStateChange={setMaskState}
           onProxyError={handleProxyError}
         />
       </main>

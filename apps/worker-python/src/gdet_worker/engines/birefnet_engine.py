@@ -258,7 +258,9 @@ class BiRefNetEngine:
         *,
         on_progress: Callable[[str, int], None],
         is_cancelled: Callable[[], bool],
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput:
+        del mask_bytes
         if job.operation != "remove_bg":
             msg = f"BiRefNetEngine suporta apenas 'remove_bg' (recebido: {job.operation!r})."
             raise UnsupportedOperationError(msg)

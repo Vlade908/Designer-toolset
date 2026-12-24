@@ -1,42 +1,78 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import {
   type BackdropStyle,
   CanvasEngine,
+  type CanvasTool,
   type CompareViewMode,
+  type MaskHistoryState,
+  type PatchPlacement,
   type ResultLayerKind,
 } from "../canvas/CanvasEngine";
+import type { NormalizedRoi } from "../document/types";
 import { messages } from "../i18n";
+
+export interface CanvasStageHandle {
+  exportMask: () => Promise<{ blob: Blob; roi: NormalizedRoi } | null>;
+  clearMask: () => void;
+}
 
 interface CanvasStageProps {
   proxyUrl: string | null;
   resultUrl: string | null;
   resultLayerKind: ResultLayerKind | null;
+  patchPlacement: PatchPlacement | null;
+  inpaintMode: boolean;
+  onMaskStateChange?: (state: MaskHistoryState) => void;
   onProxyError?: () => void;
 }
 
-export function CanvasStage({
-  proxyUrl,
-  resultUrl,
-  resultLayerKind,
-  onProxyError,
-}: CanvasStageProps) {
+export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(function CanvasStage(
+  {
+    proxyUrl,
+    resultUrl,
+    resultLayerKind,
+    patchPlacement,
+    inpaintMode,
+    onMaskStateChange,
+    onProxyError,
+  },
+  ref,
+) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CanvasEngine | null>(null);
   const onProxyErrorRef = useRef(onProxyError);
+  const onMaskStateRef = useRef(onMaskStateChange);
   onProxyErrorRef.current = onProxyError;
+  onMaskStateRef.current = onMaskStateChange;
 
   const [zoomPercent, setZoomPercent] = useState(100);
   const [viewMode, setViewMode] = useState<CompareViewMode>("after");
   const [backdrop, setBackdrop] = useState<BackdropStyle>("checkerboard");
   const [splitPercent, setSplitPercent] = useState(50);
+  const [tool, setTool] = useState<CanvasTool>("pan");
+  const [brushSize, setBrushSize] = useState(28);
+  const [maskState, setMaskState] = useState<MaskHistoryState>({
+    hasMask: false,
+    canUndo: false,
+    canRedo: false,
+  });
+
+  useImperativeHandle(ref, () => ({
+    exportMask: async () => (engineRef.current ? engineRef.current.exportMaskPngAndRoi() : null),
+    clearMask: () => engineRef.current?.clearMask(),
+  }));
 
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
     if (!container || !canvas) return;
-    const engine = new CanvasEngine(canvas, (zoom) => {
-      setZoomPercent(zoom);
+    const engine = new CanvasEngine(canvas, {
+      onZoomChange: (zoom) => setZoomPercent(zoom),
+      onMaskStateChange: (next) => {
+        setMaskState(next);
+        onMaskStateRef.current?.(next);
+      },
     });
     engineRef.current = engine;
 
@@ -81,14 +117,14 @@ export function CanvasStage({
     const engine = engineRef.current;
     if (!engine) return;
     let cancelled = false;
-    void engine.setResultLayer(resultUrl, resultLayerKind).catch(() => {
+    void engine.setResultLayer(resultUrl, resultLayerKind, patchPlacement).catch(() => {
       if (cancelled) return;
       void engine.setResultLayer(null, null);
     });
     return () => {
       cancelled = true;
     };
-  }, [resultUrl, resultLayerKind]);
+  }, [resultUrl, resultLayerKind, patchPlacement]);
 
   useEffect(() => {
     engineRef.current?.setViewMode(viewMode);
@@ -102,8 +138,30 @@ export function CanvasStage({
     engineRef.current?.setSplitPosition(splitPercent / 100);
   }, [splitPercent]);
 
+  useEffect(() => {
+    const nextTool: CanvasTool = inpaintMode ? tool : "pan";
+    engineRef.current?.setTool(nextTool);
+  }, [inpaintMode, tool]);
+
+  useEffect(() => {
+    if (inpaintMode && proxyUrl && tool === "pan") {
+      setTool("brush");
+    } else if (!inpaintMode && tool !== "pan") {
+      setTool("pan");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inpaintMode, proxyUrl]);
+
+  useEffect(() => {
+    engineRef.current?.setBrushSize(brushSize);
+  }, [brushSize]);
+
   const hasResult = Boolean(resultUrl && resultLayerKind);
   const showBackdropPicker = resultLayerKind === "mask";
+  const cursorClass =
+    tool === "brush" || tool === "eraser"
+      ? "cursor-crosshair"
+      : "cursor-grab active:cursor-grabbing";
 
   return (
     <section
@@ -198,6 +256,86 @@ export function CanvasStage({
         </button>
       </div>
 
+      {inpaintMode && proxyUrl && (
+        <div
+          className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-[11px]"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <div className="flex overflow-hidden rounded border" style={{ borderColor: "var(--border-strong)" }}>
+            {(["brush", "eraser", "pan"] as const).map((t) => {
+              const label =
+                t === "brush"
+                  ? messages.mask.brush
+                  : t === "eraser"
+                    ? messages.mask.eraser
+                    : messages.mask.pan;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTool(t)}
+                  className="min-h-[34px] px-2.5 py-1 text-[11px] font-medium"
+                  style={{
+                    backgroundColor: tool === t ? "var(--accent-bg)" : "var(--bg-surface)",
+                    color: tool === t ? "var(--accent-fg)" : "var(--text-primary)",
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="flex items-center gap-2">
+            <span>{messages.mask.brushSize}</span>
+            <input
+              type="range"
+              min={8}
+              max={120}
+              value={brushSize}
+              aria-label={messages.mask.brushSize}
+              onChange={(e) => setBrushSize(Number(e.target.value))}
+              className="w-24"
+            />
+            <span className="w-8 font-mono">{brushSize}px</span>
+          </label>
+
+          <div className="flex items-center gap-1 ml-auto">
+            <button
+              type="button"
+              disabled={!maskState.canUndo}
+              onClick={() => engineRef.current?.undoMask()}
+              className="rounded border px-2 py-1 disabled:opacity-40"
+              style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+            >
+              {messages.mask.undo}
+            </button>
+            <button
+              type="button"
+              disabled={!maskState.canRedo}
+              onClick={() => engineRef.current?.redoMask()}
+              className="rounded border px-2 py-1 disabled:opacity-40"
+              style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+            >
+              {messages.mask.redo}
+            </button>
+            <button
+              type="button"
+              disabled={!maskState.hasMask}
+              onClick={() => engineRef.current?.clearMask()}
+              className="rounded border px-2 py-1 disabled:opacity-40"
+              style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+            >
+              {messages.mask.clear}
+            </button>
+          </div>
+        </div>
+      )}
+
       {hasResult && viewMode === "split" && (
         <div
           className="flex items-center gap-3 border-b px-3 py-1.5 text-[11px]"
@@ -221,7 +359,7 @@ export function CanvasStage({
         <canvas
           ref={canvasRef}
           aria-label={messages.canvas.ariaLabel}
-          className="absolute inset-0 block cursor-grab active:cursor-grabbing"
+          className={`absolute inset-0 block ${cursorClass}`}
           style={{ touchAction: "none" }}
         />
         {!proxyUrl && (
@@ -237,4 +375,4 @@ export function CanvasStage({
       </div>
     </section>
   );
-}
+});

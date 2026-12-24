@@ -117,6 +117,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/assets/{asset_id}/export",
             get(assets::export_transparent_png),
         )
+        .route(
+            "/api/v1/assets/{asset_id}/composite",
+            get(assets::export_patch_composite_png),
+        )
         .route("/api/v1/jobs", post(jobs::create_job))
         .route(
             "/api/v1/jobs/{job_id}",

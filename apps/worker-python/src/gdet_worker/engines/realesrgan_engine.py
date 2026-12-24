@@ -120,7 +120,9 @@ class RealEsrganEngine:
         *,
         on_progress: Callable[[str, int], None],
         is_cancelled: Callable[[], bool],
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput:
+        del mask_bytes
         if job.operation != "upscale":
             msg = f"RealEsrganEngine suporta apenas 'upscale' (recebido: {job.operation!r})."
             raise UnsupportedOperationError(msg)

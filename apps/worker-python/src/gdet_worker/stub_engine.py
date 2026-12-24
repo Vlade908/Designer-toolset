@@ -78,7 +78,9 @@ class StubInferenceEngine:
         *,
         on_progress: Callable[[str, int], None],
         is_cancelled: Callable[[], bool],
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput:
+        del mask_bytes
         stages = [
             ("loading_sanitized_input", 20),
             ("stub_inference_step_1", 45),

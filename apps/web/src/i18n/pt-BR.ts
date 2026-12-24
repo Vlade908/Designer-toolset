@@ -2,7 +2,7 @@ export const ptBR = {
   app: {
     brand: "Graphic Designer Essential Tools",
     shortBrand: "GDET",
-    phaseBadge: "Fase 2 · BiRefNet + Real-ESRGAN",
+    phaseBadge: "Fase 3 · MVP Completo",
     themeToLight: "Tema claro",
     themeToDark: "Tema escuro",
   },
@@ -51,6 +51,7 @@ export const ptBR = {
     downloadCutout: "Baixar PNG transparente",
     downloadMask: "Baixar máscara alpha",
     downloadUpscaled: "Baixar PNG upscalado",
+    downloadCleaned: "Baixar PNG limpo",
     modelLabel: "Modelo",
     states: {
       queued: "Na fila",
@@ -65,6 +66,16 @@ export const ptBR = {
       committed: "Confirmado",
       refunded: "Estornado",
     },
+  },
+  mask: {
+    brush: "Pincel",
+    eraser: "Borracha",
+    pan: "Mover",
+    brushSize: "Tamanho",
+    undo: "Desfazer",
+    redo: "Refazer",
+    clear: "Limpar",
+    hint: "Pinte a área desejada para limpeza (use 2 dedos para zoom no celular).",
   },
   canvas: {
     emptyTitle: "Nenhuma imagem carregada",
@@ -97,6 +108,8 @@ export const ptBR = {
     "errors.job.missingIdempotencyKey": "Chave de idempotência ausente.",
     "errors.job.ownershipAttestationRequired": "Confirme a declaração de titularidade antes de executar.",
     "errors.job.invalidRoi": "Coordenadas ROI fora do intervalo válido [0, 1].",
+    "errors.job.emptyInpaintMask": "Pinte uma área da imagem antes de executar a limpeza.",
+    "errors.job.inpaintMaskTooLarge": "A área mascarada excede o limite do plano atual.",
     "errors.job.unsupportedScaleFactor": "Fator de escala não permitido para o plano atual.",
     "errors.job.upscaleExceedsTier": "A resolução final do upscale excede o limite do plano atual.",
     "errors.job.notFound": "Job não encontrado.",

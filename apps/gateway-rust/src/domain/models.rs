@@ -248,6 +248,7 @@ pub struct TierLimitsResponse {
     pub max_upload_bytes: usize,
     pub max_input_megapixels: u32,
     pub max_upscale_output_megapixels: u32,
+    pub max_inpaint_mask_coverage_percent: u8,
     pub allowed_upscale_factors: Vec<u8>,
     pub allowed_execution_modes: Vec<String>,
 }

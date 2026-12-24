@@ -1,4 +1,4 @@
-# Override opcional para rodar o worker Python com GPU NVIDIA (BiRefNet + Real-ESRGAN LRU-1).
+# Override opcional para rodar o worker Python com GPU NVIDIA (BiRefNet + Real-ESRGAN + LaMa LRU-1).
 # Uso:
 #   python infra/scripts/fetch_models.py all
 #   docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml up --build
@@ -17,6 +17,10 @@ services:
       REALESRGAN_DEVICE: ${REALESRGAN_DEVICE:-auto}
       UPSCALE_TILE_SIZE: ${UPSCALE_TILE_SIZE:-256}
       UPSCALE_TILE_OVERLAP: ${UPSCALE_TILE_OVERLAP:-32}
+      LAMA_MODEL_PATH: /models/lama/lama_fp32.onnx
+      LAMA_DEVICE: ${LAMA_DEVICE:-auto}
+      INPAINT_ROI_PADDING_PX: ${INPAINT_ROI_PADDING_PX:-128}
+      INPAINT_FEATHER_PX: ${INPAINT_FEATHER_PX:-8}
       ORT_CUDA_MEM_LIMIT_MB: ${ORT_CUDA_MEM_LIMIT_MB:-5632}
     volumes:
       - ../models/weights:/models:ro

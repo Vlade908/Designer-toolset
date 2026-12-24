@@ -40,6 +40,7 @@ export interface EntitlementsResponse {
     maxUploadBytes: number;
     maxInputMegapixels: number;
     maxUpscaleOutputMegapixels: number;
+    maxInpaintMaskCoveragePercent: number;
     allowedUpscaleFactors: number[];
     allowedExecutionModes: string[];
   };
@@ -68,6 +69,7 @@ export interface CreateJobPayload {
   operation: Operation;
   executionMode?: "server" | "local_webgpu" | "auto";
   sourceAssetId: string;
+  maskAssetId?: string;
   normalizedRoi?: NormalizedRoi;
   params?: Record<string, unknown>;
   ownershipAttestation?: boolean;
@@ -147,6 +149,32 @@ export function getAssetProxyUrl(assetId: string, maxEdge = 1600): string {
 export function getTransparentExportUrl(sourceAssetId: string, maskAssetId: string): string {
   const params = new URLSearchParams({ maskAssetId });
   return `${API_BASE}/api/v1/assets/${encodeURIComponent(sourceAssetId)}/export?${params.toString()}`;
+}
+
+export function getPatchCompositeExportUrl(
+  sourceAssetId: string,
+  patchAssetId: string,
+  offsetX: number,
+  offsetY: number,
+): string {
+  const params = new URLSearchParams({
+    patchAssetId,
+    offsetX: String(Math.max(0, Math.round(offsetX))),
+    offsetY: String(Math.max(0, Math.round(offsetY))),
+  });
+  return `${API_BASE}/api/v1/assets/${encodeURIComponent(sourceAssetId)}/composite?${params.toString()}`;
+}
+
+export async function uploadMaskBlob(blob: Blob): Promise<AssetUploadResponse> {
+  const file = new File([blob], "mask.png", { type: "image/png" });
+  const form = new FormData();
+  form.append("file", file);
+  form.append("purpose", "mask");
+  const res = await fetch(`${API_BASE}/api/v1/assets/upload`, {
+    method: "POST",
+    body: form,
+  });
+  return parseOrThrow<AssetUploadResponse>(res);
 }
 
 export function estimateUpscaleOutput(

@@ -3,6 +3,7 @@ import {
   clampSplitPosition,
   clampUnit,
   computeFitTransform,
+  computeNormalizedBoundsFromAlpha,
   normalizedRoiToPixels,
   screenToNormalized,
 } from "./CanvasEngine";
@@ -11,6 +12,7 @@ import {
   estimateUpscaleOutput,
   getAssetDownloadUrl,
   getAssetProxyUrl,
+  getPatchCompositeExportUrl,
   getTransparentExportUrl,
   type JobResult,
   loadActiveAsset,
@@ -110,6 +112,26 @@ describe("sessionStorage active asset persistence", () => {
 
     const badEst = estimateUpscaleOutput(1920, 1080, 4, 16);
     expect(badEst.exceedsTier).toBe(true);
+
+    expect(getPatchCompositeExportUrl("src-1", "ptc-2", 120, 80)).toBe(
+      "/api/v1/assets/src-1/composite?patchAssetId=ptc-2&offsetX=120&offsetY=80",
+    );
+
+    const emptyMask = new Uint8ClampedArray(10 * 10 * 4);
+    expect(computeNormalizedBoundsFromAlpha(emptyMask, 10, 10)).toBeNull();
+
+    const painted = new Uint8ClampedArray(10 * 10 * 4);
+    for (let y = 2; y < 5; y += 1) {
+      for (let x = 3; x < 8; x += 1) {
+        painted[(y * 10 + x) * 4 + 3] = 255;
+      }
+    }
+    expect(computeNormalizedBoundsFromAlpha(painted, 10, 10)).toEqual({
+      x: 0.3,
+      y: 0.2,
+      width: 0.5,
+      height: 0.3,
+    });
 
     const sampleResult: JobResult = {
       layerType: "mask",

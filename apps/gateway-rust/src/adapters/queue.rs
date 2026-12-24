@@ -536,6 +536,7 @@ mod tests {
                 max_upload_bytes: 15_728_640,
                 max_input_megapixels: 12,
                 max_upscale_output_megapixels: 16,
+                max_inpaint_mask_coverage_percent: 35,
                 allowed_upscale_factors: vec![2, 4],
                 max_concurrent_jobs: 2,
                 queue_lane: QueueLane::Standard,

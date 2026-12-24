@@ -17,6 +17,7 @@ from gdet_worker.engines.birefnet_engine import (
     InferenceOomError,
     UnsupportedOperationError,
 )
+from gdet_worker.engines.lama_engine import LaMaEngine
 from gdet_worker.engines.realesrgan_engine import RealEsrganEngine
 from gdet_worker.engines.router import MultiModelRouter
 from gdet_worker.scheduler import WeightedFairScheduler
@@ -38,6 +39,7 @@ class InferenceEngine(Protocol):
         *,
         on_progress: Any,
         is_cancelled: Any,
+        mask_bytes: bytes | None = None,
     ) -> StubExecutionOutput: ...
 
 
@@ -102,8 +104,21 @@ def _build_engine(config: WorkerConfig) -> InferenceEngine:
         logger.info("RealEsrganEngine carregada providers=%s", upscaler.active_providers)
         return upscaler
 
+    if config.worker_engine == "lama":
+        inpainter = LaMaEngine(
+            model_path=config.lama_model_path,
+            manifest_path=config.birefnet_manifest_path,
+            expected_sha256=config.lama_model_sha256,
+            device=config.lama_device,
+            cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+            padding_px=config.inpaint_padding_px,
+            feather_px=config.inpaint_feather_px,
+        )
+        logger.info("LaMaEngine carregada providers=%s", inpainter.active_providers)
+        return inpainter
+
     if config.worker_engine == "gpu":
-        logger.info("MultiModelRouter LRU-1 pronto (remove_bg + upscale sob demanda)")
+        logger.info("MultiModelRouter LRU-1 pronto (remove_bg + upscale + inpaint sob demanda)")
         return MultiModelRouter(
             {
                 "remove_bg": lambda: BiRefNetEngine(
@@ -121,6 +136,15 @@ def _build_engine(config: WorkerConfig) -> InferenceEngine:
                     cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
                     tile_size=config.upscale_tile_size,
                     tile_overlap=config.upscale_tile_overlap,
+                ),
+                "inpaint": lambda: LaMaEngine(
+                    model_path=config.lama_model_path,
+                    manifest_path=config.birefnet_manifest_path,
+                    expected_sha256=config.lama_model_sha256,
+                    device=config.lama_device,
+                    cuda_mem_limit_mb=config.ort_cuda_mem_limit_mb,
+                    padding_px=config.inpaint_padding_px,
+                    feather_px=config.inpaint_feather_px,
                 ),
             }
         )
@@ -209,6 +233,10 @@ def main() -> None:
 
             obj = s3.get_object(Bucket=config.s3_bucket, Key=job.source_object_key)
             source_bytes: bytes = obj["Body"].read()
+            mask_bytes: bytes | None = None
+            if job.mask_object_key:
+                mask_obj = s3.get_object(Bucket=config.s3_bucket, Key=job.mask_object_key)
+                mask_bytes = mask_obj["Body"].read()
 
             try:
                 output = engine.run(
@@ -216,6 +244,7 @@ def main() -> None:
                     source_bytes,
                     on_progress=on_progress,
                     is_cancelled=is_cancelled,
+                    mask_bytes=mask_bytes,
                 )
             except JobCancelledError:
                 _publish_status(

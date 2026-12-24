@@ -265,6 +265,134 @@ pub fn downscale_png_proxy(png_bytes: &[u8], max_edge: u32) -> Result<Vec<u8>, A
     encode_clean_png(rgba.as_raw(), rgba.width(), rgba.height())
 }
 
+/// Valida a máscara PNG de inpainting (não vazia e dentro do teto de cobertura do tier).
+pub fn validate_inpaint_mask_png(
+    mask_png: &[u8],
+    max_coverage_percent: u8,
+) -> Result<f32, AppError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::new(Cursor::new(mask_png));
+    reader.set_format(ImageFormat::Png);
+    reader.limits(limits);
+    let rgba = reader
+        .decode()
+        .map_err(|_| {
+            AppError::unprocessable(
+                "INVALID_MASK_PNG",
+                "errors.upload.decodeFailed",
+                "máscara PNG inválida",
+            )
+        })?
+        .to_rgba8();
+
+    let total = u64::from(rgba.width())
+        .checked_mul(u64::from(rgba.height()))
+        .ok_or_else(|| AppError::internal("overflow em dimensões da máscara"))?;
+    if total == 0 {
+        return Err(AppError::unprocessable(
+            "EMPTY_INPAINT_MASK",
+            "errors.job.emptyInpaintMask",
+            "máscara de limpeza vazia",
+        ));
+    }
+
+    let has_transparency = rgba.pixels().any(|p| p[3] < 255);
+    let mut active_count: u64 = 0;
+    for px in rgba.pixels() {
+        let lum = (u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3;
+        let is_active = if has_transparency {
+            px[3] >= 128 && lum >= 32
+        } else {
+            lum >= 128
+        };
+        if is_active {
+            active_count += 1;
+        }
+    }
+
+    if active_count == 0 {
+        return Err(AppError::unprocessable(
+            "EMPTY_INPAINT_MASK",
+            "errors.job.emptyInpaintMask",
+            "pinte pelo menos uma área antes de executar",
+        ));
+    }
+
+    let coverage_pct = (active_count as f64 / total as f64) * 100.0;
+    if coverage_pct > f64::from(max_coverage_percent) {
+        return Err(AppError::unprocessable(
+            "INPAINT_MASK_TOO_LARGE",
+            "errors.job.inpaintMaskTooLarge",
+            "área mascarada excede o limite do tier atual",
+        ));
+    }
+
+    Ok(coverage_pct as f32)
+}
+
+/// Compõe uma camada `patch` RGBA sobre a imagem fonte em resolução original (source-over),
+/// preservando 100% dos pixels fora do patch.
+pub fn compose_patch_png(
+    source_png: &[u8],
+    patch_png: &[u8],
+    offset_x: u32,
+    offset_y: u32,
+) -> Result<Vec<u8>, AppError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut src_reader = ImageReader::new(Cursor::new(source_png));
+    src_reader.set_format(ImageFormat::Png);
+    src_reader.limits(limits.clone());
+    let mut src_rgba = src_reader
+        .decode()
+        .map_err(|_| {
+            AppError::unprocessable(
+                "INVALID_SOURCE_PNG",
+                "errors.upload.decodeFailed",
+                "falha ao ler imagem fonte",
+            )
+        })?
+        .to_rgba8();
+
+    let mut patch_reader = ImageReader::new(Cursor::new(patch_png));
+    patch_reader.set_format(ImageFormat::Png);
+    patch_reader.limits(limits);
+    let patch_rgba = patch_reader
+        .decode()
+        .map_err(|_| {
+            AppError::unprocessable(
+                "INVALID_PATCH_PNG",
+                "errors.upload.decodeFailed",
+                "falha ao ler patch de inpainting",
+            )
+        })?
+        .to_rgba8();
+
+    let (sw, sh) = (src_rgba.width(), src_rgba.height());
+    for (px_x, px_y, p_px) in patch_rgba.enumerate_pixels() {
+        let dst_x = offset_x.saturating_add(px_x);
+        let dst_y = offset_y.saturating_add(px_y);
+        if dst_x >= sw || dst_y >= sh || p_px[3] == 0 {
+            continue;
+        }
+        let alpha = f32::from(p_px[3]) / 255.0;
+        let inv = 1.0 - alpha;
+        let dst = src_rgba.get_pixel_mut(dst_x, dst_y);
+        dst[0] = (f32::from(p_px[0]) * alpha + f32::from(dst[0]) * inv).round() as u8;
+        dst[1] = (f32::from(p_px[1]) * alpha + f32::from(dst[1]) * inv).round() as u8;
+        dst[2] = (f32::from(p_px[2]) * alpha + f32::from(dst[2]) * inv).round() as u8;
+    }
+
+    encode_clean_png(src_rgba.as_raw(), sw, sh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +528,81 @@ mod tests {
             assert!(decoded.is_ok());
             if let Ok(img) = decoded {
                 assert_eq!((img.width(), img.height()), (160, 80));
+            }
+        }
+    }
+
+    #[test]
+    fn validates_inpaint_mask_coverage_and_empty_rejection() {
+        let empty = RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 0]));
+        let mut empty_bytes = Vec::new();
+        let _ = image::codecs::png::PngEncoder::new(&mut empty_bytes).write_image(
+            empty.as_raw(),
+            40,
+            40,
+            image::ExtendedColorType::Rgba8,
+        );
+        assert!(matches!(
+            validate_inpaint_mask_png(&empty_bytes, 35),
+            Err(AppError::UnprocessableEntity {
+                code: "EMPTY_INPAINT_MASK",
+                ..
+            })
+        ));
+
+        let partial = RgbaImage::from_fn(40, 40, |x, y| {
+            if x < 10 && y < 40 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let mut partial_bytes = Vec::new();
+        let _ = image::codecs::png::PngEncoder::new(&mut partial_bytes).write_image(
+            partial.as_raw(),
+            40,
+            40,
+            image::ExtendedColorType::Rgba8,
+        );
+        // 25% coverage: ok com limite 35%, bloqueia com limite 20%.
+        assert!(validate_inpaint_mask_png(&partial_bytes, 35).is_ok());
+        assert!(matches!(
+            validate_inpaint_mask_png(&partial_bytes, 20),
+            Err(AppError::UnprocessableEntity {
+                code: "INPAINT_MASK_TOO_LARGE",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn composes_patch_preserving_outer_pixels() {
+        let src = make_png(32, 32);
+        let patch = RgbaImage::from_fn(8, 8, |x, _| {
+            if x < 4 {
+                image::Rgba([200, 10, 10, 255])
+            } else {
+                image::Rgba([200, 10, 10, 0])
+            }
+        });
+        let mut patch_bytes = Vec::new();
+        let _ = image::codecs::png::PngEncoder::new(&mut patch_bytes).write_image(
+            patch.as_raw(),
+            8,
+            8,
+            image::ExtendedColorType::Rgba8,
+        );
+
+        let composed = compose_patch_png(&src, &patch_bytes, 10, 10);
+        assert!(composed.is_ok());
+        if let Ok(bytes) = composed {
+            let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png);
+            assert!(img.is_ok());
+            if let Ok(decoded) = img {
+                let rgba = decoded.to_rgba8();
+                assert_eq!(rgba.get_pixel(11, 12)[0], 200);
+                assert_eq!(rgba.get_pixel(16, 12)[0], 16);
+                assert_eq!(rgba.get_pixel(2, 2)[0], 2);
             }
         }
     }

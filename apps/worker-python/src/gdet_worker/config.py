@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
-WorkerEngine = Literal["stub", "birefnet", "realesrgan", "gpu"]
+WorkerEngine = Literal["stub", "birefnet", "realesrgan", "lama", "gpu"]
 DeviceMode = Literal["auto", "cuda", "cpu"]
 
 
@@ -41,11 +41,15 @@ class WorkerConfig:
     realesrgan_device: DeviceMode
     upscale_tile_size: int
     upscale_tile_overlap: int
+    lama_model_path: str
+    lama_model_sha256: str | None
+    lama_device: DeviceMode
+    inpaint_padding_px: int
+    inpaint_feather_px: int
     ort_cuda_mem_limit_mb: int
     priority_stream: str = "jobs:priority"
     standard_stream: str = "jobs:standard"
     status_stream: str = "job:status_events"
-    inpaint_padding_px: int = 128
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
@@ -54,12 +58,13 @@ class WorkerConfig:
             "stub": "stub",
             "birefnet": "birefnet",
             "realesrgan": "realesrgan",
+            "lama": "lama",
             "gpu": "gpu",
         }
         if raw_engine not in engine_map:
             msg = (
                 f"WORKER_ENGINE invalido: {raw_engine!r}. "
-                "Permitidos: stub, birefnet, realesrgan, gpu."
+                "Permitidos: stub, birefnet, realesrgan, lama, gpu."
             )
             raise ValueError(msg)
         engine = engine_map[raw_engine]
@@ -68,6 +73,7 @@ class WorkerConfig:
         realesrgan_device = _parse_device(
             os.getenv("REALESRGAN_DEVICE", "auto"), "REALESRGAN_DEVICE"
         )
+        lama_device = _parse_device(os.getenv("LAMA_DEVICE", "auto"), "LAMA_DEVICE")
 
         priority_weight = max(1, int(os.getenv("WFQ_PRIORITY_WEIGHT", "4")))
         standard_weight = max(1, int(os.getenv("WFQ_STANDARD_WEIGHT", "1")))
@@ -77,6 +83,9 @@ class WorkerConfig:
         tile_size = min(512, max(64, int(os.getenv("UPSCALE_TILE_SIZE", "256"))))
         raw_overlap = max(0, int(os.getenv("UPSCALE_TILE_OVERLAP", "32")))
         tile_overlap = min(raw_overlap, tile_size // 2)
+
+        inpaint_padding = min(512, max(16, int(os.getenv("INPAINT_ROI_PADDING_PX", "128"))))
+        inpaint_feather = min(64, max(0, int(os.getenv("INPAINT_FEATHER_PX", "8"))))
 
         return cls(
             worker_engine=engine,
@@ -104,5 +113,10 @@ class WorkerConfig:
             realesrgan_device=realesrgan_device,
             upscale_tile_size=tile_size,
             upscale_tile_overlap=tile_overlap,
+            lama_model_path=os.getenv("LAMA_MODEL_PATH", "models/weights/lama/lama_fp32.onnx"),
+            lama_model_sha256=os.getenv("LAMA_MODEL_SHA256", "").strip() or None,
+            lama_device=lama_device,
+            inpaint_padding_px=inpaint_padding,
+            inpaint_feather_px=inpaint_feather,
             ort_cuda_mem_limit_mb=mem_limit_mb,
         )

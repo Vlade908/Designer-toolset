@@ -18,6 +18,7 @@ use crate::domain::models::{
     CreateJobRequest, CreateJobResponse, ExecutionMode, JobEvent, JobRecord, JobStatus,
     JobStatusResponse, LedgerState, Operation, QueueMessage,
 };
+use crate::domain::sanitizer::validate_inpaint_mask_png;
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
 
@@ -173,6 +174,33 @@ pub async fn create_job(
     } else {
         None
     };
+
+    if req.operation == Operation::Inpaint {
+        if let Some(mask_key) = &mask_object_key {
+            let mask_bytes = state.storage.get_object(mask_key).await?;
+            let max_cov = policy.max_inpaint_mask_coverage_percent;
+            let _permit = state
+                .sanitizer_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::unavailable("validador de máscara sobrecarregado"))?;
+            let _cov = tokio::task::spawn_blocking(move || {
+                validate_inpaint_mask_png(&mask_bytes, max_cov)
+            })
+            .await
+            .map_err(|err| AppError::internal(format!("falha ao validar máscara: {err}")))??;
+        } else if let Some(roi) = &req.normalized_roi {
+            let roi_cov_pct = roi.width * roi.height * 100.0;
+            if roi_cov_pct > f64::from(policy.max_inpaint_mask_coverage_percent) {
+                return Err(AppError::unprocessable(
+                    "INPAINT_MASK_TOO_LARGE",
+                    "errors.job.inpaintMaskTooLarge",
+                    "região ROI excede a cobertura máxima do tier atual",
+                ));
+            }
+        }
+    }
 
     let candidate_job_id = Uuid::now_v7().to_string();
     let reserve = state
@@ -444,6 +472,7 @@ mod tests {
             max_upload_bytes: 15_728_640,
             max_input_megapixels: 12,
             max_upscale_output_megapixels: max_out_mp,
+            max_inpaint_mask_coverage_percent: 35,
             allowed_upscale_factors: vec![2, 4],
             max_concurrent_jobs: 1,
             queue_lane: QueueLane::Standard,

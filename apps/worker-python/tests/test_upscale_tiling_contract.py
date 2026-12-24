@@ -75,8 +75,9 @@ class _StubRouterEngine:
         *,
         on_progress: Any,
         is_cancelled: Any,
+        mask_bytes: bytes | None = None,
     ) -> Any:
-        del job, sanitized_source_bytes, on_progress, is_cancelled
+        del job, sanitized_source_bytes, on_progress, is_cancelled, mask_bytes
         self.calls += 1
         return self.key
 

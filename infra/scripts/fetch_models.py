@@ -29,6 +29,13 @@ MODELS: dict[str, dict[str, str]] = {
         "url": "https://huggingface.co/othytenk/realesrgan-x4plus/resolve/main/realesrgan_x4plus_fp16.onnx",
         "format": "onnx-fp16",
     },
+    "lama": {
+        "repo": "Carve/LaMa-ONNX",
+        "license": "Apache-2.0",
+        "filename": "lama/lama_fp32.onnx",
+        "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+        "format": "onnx-fp32",
+    },
 }
 
 DEFAULT_WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "models" / "weights"

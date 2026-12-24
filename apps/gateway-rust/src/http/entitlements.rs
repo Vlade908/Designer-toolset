@@ -20,6 +20,7 @@ pub async fn get_me(
             max_upload_bytes: policy.max_upload_bytes,
             max_input_megapixels: policy.max_input_megapixels,
             max_upscale_output_megapixels: policy.max_upscale_output_megapixels,
+            max_inpaint_mask_coverage_percent: policy.max_inpaint_mask_coverage_percent,
             allowed_upscale_factors: policy.allowed_upscale_factors.clone(),
             allowed_execution_modes: policy.allowed_execution_modes.clone(),
         },

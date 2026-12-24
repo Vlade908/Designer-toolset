@@ -46,29 +46,29 @@ flowchart LR
 
 ---
 
-## Fase 2 — Upscale de Imagens com Tiling + Router LRU-1 *(Em implementação — `feat/phase-2-upscale`)*
+## Fase 2 — Upscale de Imagens com Tiling + Router LRU-1 *(Concluída — `34012af`)*
 
 **Objetivo:** Adicionar Super Resolution (`2x` e `4x`) com `Real-ESRGAN` FP16 (`BSD-3-Clause`), tiling com overlap/blending Hann sem emendas e proteção contra OOM em GPU de 8 GB.
 
 | Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **2.1 Motor de *tiling* com overlap + janela Hann 2D** | 0.6, 1.2 | `apps/worker-python/src/gdet_worker/tiling.py` | `tile_size=256`, `tile_overlap=32`, blending raised-cosine sem emendas (`erro <= 1/255` em constante) e progresso real por tile via SSE. | Implementado |
-| **2.2 `RealEsrganEngine` FP16 + `MultiModelRouter` LRU-1** | 2.1 | `apps/worker-python/src/gdet_worker/engines/realesrgan_engine.py`, `router.py` | Upscale `2x`/`4x` preservando canal alpha; SHA-256 verificado; evicção LRU-1 entre `BiRefNet` e `Real-ESRGAN` em 8 GB VRAM. | Implementado |
-| **2.3 Validação de teto por tier + rota `/proxy`** | 1.3 | `apps/gateway-rust/src/http/jobs.rs`, `assets.rs`, `domain/sanitizer.rs` | Gateway rejeita `scaleFactor` inválido e saída acima de `maxUpscaleOutputMegapixels` antes da reserva no ledger; preview servido via `/proxy?maxEdge=1600`. | Implementado |
-| **2.4 UI de Upscale + Comparação Antes/Depois/Split** | 2.2, 2.3 | `apps/web/src/components/CanvasStage.tsx`, `src/App.tsx` | UI lê fatores/teto de `/entitlements/me`, exibe resolução estimada, compara proxy antes/depois/split e oferece download full-res. | Implementado |
+| **2.1 Motor de *tiling* com overlap + janela Hann 2D** | 0.6, 1.2 | `apps/worker-python/src/gdet_worker/tiling.py` | `tile_size=256`, `tile_overlap=32`, blending raised-cosine sem emendas (`erro <= 1/255` em constante) e progresso real por tile via SSE. | Concluído |
+| **2.2 `RealEsrganEngine` FP16 + `MultiModelRouter` LRU-1** | 2.1 | `apps/worker-python/src/gdet_worker/engines/realesrgan_engine.py`, `router.py` | Upscale `2x`/`4x` preservando canal alpha; SHA-256 verificado; evicção LRU-1 em 8 GB VRAM (`265.8 ms/tile`). | Concluído |
+| **2.3 Validação de teto por tier + rota `/proxy`** | 1.3 | `apps/gateway-rust/src/http/jobs.rs`, `assets.rs`, `domain/sanitizer.rs` | Gateway rejeita `scaleFactor` inválido e saída acima de `maxUpscaleOutputMegapixels` antes da reserva no ledger; preview via `/proxy?maxEdge=1600`. | Concluído |
+| **2.4 UI de Upscale + Comparação Antes/Depois/Split** | 2.2, 2.3 | `apps/web/src/components/CanvasStage.tsx`, `src/App.tsx` | UI lê fatores/teto de `/entitlements/me`, exibe resolução estimada, compara proxy antes/depois/split e oferece download full-res. | Concluído |
 
 ---
 
-## Fase 3 — Remoção de Objetos / Limpeza (Inpainting ROI) + Touch UX Avançado
+## Fase 3 — Remoção de Objetos / Limpeza (Inpainting ROI) + Touch UX *(Em implementação — `feat/phase-3-inpaint`)*
 
-**Objetivo:** Completar o MVP das 3 ferramentas com recorte ROI não destrutivo (`LaMa`), experiência de pintura excelente em celulares e blindagem legal completa.
+**Objetivo:** Completar o MVP das 3 ferramentas com `LaMa` (`Apache-2.0`), recorte ROI + feathering não destrutivo (`patch` layer), validação de cobertura de máscara por tier e pincel/lupa touch no canvas.
 
-| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **3.1 Motor de máscara + Touch UX com Lupa (*Loupe*)** | 1.4 | `apps/web/src/canvas/brush.ts`, `touch.ts` | Pincel 1 dedo, pinch-to-zoom e pan 2 dedos; lupa deslocada acima do dedo; saída em coordenadas normalizadas `[0.0, 1.0]` e PNG binário. | Alto (precisão de gestos multi-touch em iOS Safari/Android Chrome). |
-| **3.2 Worker `inpaint` com `LaMa` ROI Crop-and-Composite** | 0.6, 1.3 | `apps/worker-python/src/gdet_worker/engines/lama.py` | Recorta bounding box + `padding=128px`, alinha múltiplo de 8, devolve apenas camada `patch` com `offset` e `boundingBox`; pixels externos 100% intactos. | Médio (bordas visíveis em máscaras muito próximas à margem). |
-| **3.3 `ownershipAttestation` e Rate-Limit Reforçado** | 3.2 | `apps/gateway-rust/src/http/jobs.rs`, `apps/web/src/components/legal/` | API retorna `422` se `ownershipAttestation != true`; UI enquadra como "Remoção de Objetos / Limpeza (Inpainting)"; Termos e aviso LGPD publicados. | Baixo (alto impacto jurídico se negligenciado). |
-| **3.4 Auditoria Pré-Lançamento (DAST + Fuzz + E2E Mobile)** | 3.1–3.3 | `tests/`, `docs/SECURITY.md` | ZAP baseline sem achados altos, `cargo-fuzz` limpo, E2E Playwright verde em desktop e mobile, *kill switch* de tier `free` testado. | Médio. |
+| **3.1 Motor de máscara + Touch UX com Lupa (*Loupe*)** | 1.4 | `apps/web/src/canvas/CanvasEngine.ts`, `src/components/CanvasStage.tsx` | Pincel, borracha, tamanho, undo/redo, 2 dedos pinch/pan e lupa `1.8×` deslocada acima do dedo; exporta PNG + ROI `[0..1]`. | Implementado |
+| **3.2 Worker `inpaint` com `LaMa` ROI + Router LRU-1 (3 modelos)** | 0.6, 2.2 | `apps/worker-python/src/gdet_worker/engines/lama_engine.py`, `main.py` | ROI bounding box + `padding=128px`, alinhado 8px, inferência `512×512`, feathering gaussiano -> `patch` layer; SHA-256 verificado. | Implementado |
+| **3.3 Validação de máscara por tier + rota `/composite`** | 3.2 | `apps/gateway-rust/src/domain/sanitizer.rs`, `http/jobs.rs`, `http/assets.rs` | `ownershipAttestation` obrigatório; máscara vazia ou acima de `maxInpaintMaskCoveragePercent` rejeitada antes do ledger; export full-res via `/composite`. | Implementado |
+| **3.4 Auditoria Pré-Lançamento (DAST + Fuzz + E2E Mobile)** | 3.1–3.3 | `tests/`, `docs/SECURITY.md` | ZAP baseline sem achados altos, `cargo-fuzz` limpo, E2E Playwright verde em desktop e mobile, *kill switch* de tier `free` testado. | Pendente |
 
 ---
 
