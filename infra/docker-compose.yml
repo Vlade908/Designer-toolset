@@ -12,7 +12,7 @@ services:
     networks:
       - gdet-internal
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     cap_drop:
       - ALL
     cap_add:
@@ -35,7 +35,7 @@ services:
     networks:
       - gdet-internal
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -43,7 +43,7 @@ services:
       retries: 10
 
   s3:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.1.0
     environment:
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: 0.0.0.0:9000
@@ -56,8 +56,8 @@ services:
     networks:
       - gdet-internal
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:${S3_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_HOST_PORT:-9001}:9001"
     healthcheck:
       test: ["CMD", "sh", "-ec", "curl --fail http://127.0.0.1:9000/health/ready || exit 1"]
       interval: 10s
@@ -181,7 +181,7 @@ services:
       - gdet-internal
       - gdet-edge
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${GATEWAY_HOST_PORT:-8080}:8080"
     read_only: true
     cap_drop:
       - ALL

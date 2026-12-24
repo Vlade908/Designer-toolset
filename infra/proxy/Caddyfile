@@ -1,0 +1,28 @@
+# Reverse proxy TLS (Caddy v2) para a API do GDET em staging/produção.
+# Topologia recomendada para cookies HttpOnly + SameSite=Lax; Secure:
+#   Frontend: https://app.<dominio>
+#   API:      https://api.<dominio>  (definido em GDET_API_DOMAIN)
+
+{$GDET_API_DOMAIN:api.staging.example.com} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy gateway-rust:8080 {
+		# Desativa buffering para streaming SSE (/api/v1/jobs/{id}/events).
+		flush_interval -1
+
+		transport http {
+			dial_timeout 5s
+			read_timeout 120s
+			write_timeout 120s
+		}
+	}
+}
