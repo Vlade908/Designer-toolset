@@ -4,6 +4,12 @@ import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    exclude: ["onnxruntime-web"],
+  },
+  worker: {
+    format: "es",
+  },
   server: {
     port: 5173,
     proxy: {

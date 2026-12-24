@@ -2,7 +2,7 @@ export const ptBR = {
   app: {
     brand: "Graphic Designer Essential Tools",
     shortBrand: "GDET",
-    phaseBadge: "Fase 4.1b · Planos & Uso",
+    phaseBadge: "Fase 4.2 · WebGPU Local-First",
     themeToLight: "Tema claro",
     themeToDark: "Tema escuro",
   },
@@ -69,7 +69,30 @@ export const ptBR = {
     noReasonDash: "—",
     freeTierPausedBanner:
       "A fila gratuita está temporariamente pausada para proteção de orçamento. Jobs já em execução continuam normalmente.",
+    freeTierPausedLocalHint:
+      "Você pode continuar usando Remoção de Fundo no modo Local · WebGPU neste dispositivo.",
     freeTierPausedCta: "Ver planos",
+  },
+  webgpu: {
+    sectionTitle: "Modo de execução",
+    localMode: "Local · WebGPU",
+    cloudMode: "Nuvem · GPU",
+    privacyLocalBadge: "Imagem processada localmente — nenhum upload enviado.",
+    cacheNotDownloaded: "Modelo local não baixado",
+    cacheReady: "Modelo pronto no cache local",
+    cacheDownloading: "Baixando modelo local",
+    downloadButton: "Baixar modelo local",
+    clearCacheButton: "Limpar cache",
+    clearingCache: "Limpando...",
+    cacheCleared: "Cache do modelo local removido.",
+    optInHint:
+      "Download único com verificação SHA-256 salvo em OPFS (licença MIT). Nenhum peso é baixado sem sua confirmação.",
+    fallbackNotice:
+      "WebGPU indisponível nesta execução — alternando automaticamente para Nuvem · GPU.",
+    fallbackBlockedByPause:
+      "WebGPU falhou e a fila gratuita na nuvem está temporariamente pausada.",
+    stageDownloading: "downloading_model",
+    stageLocalDone: "local_completed",
   },
   upload: {
     sectionTitle: "Imagem fonte",
@@ -187,6 +210,12 @@ export const ptBR = {
     "errors.billing.signatureExpired": "Assinatura de webhook expirada.",
     "errors.billing.invalidPayload": "Payload de billing inválido.",
     "errors.billing.providerNotFound": "Provedor de billing não disponível.",
+    "errors.webgpu.integrityMismatch":
+      "Falha na verificação SHA-256 do modelo local. Arquivo descartado por segurança.",
+    "errors.webgpu.downloadFailed":
+      "Não foi possível baixar o modelo local. Verifique sua conexão ou use Nuvem · GPU.",
+    "errors.webgpu.inferenceFailed":
+      "Falha na execução WebGPU local.",
     "errors.service.unavailable": "Serviço temporariamente indisponível.",
     "errors.internal": "Erro interno inesperado.",
   },
