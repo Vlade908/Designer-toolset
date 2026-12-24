@@ -15,6 +15,25 @@ pub enum Operation {
     Inpaint,
 }
 
+impl Operation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoveBg => "remove_bg",
+            Self::Upscale => "upscale",
+            Self::Inpaint => "inpaint",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "remove_bg" => Some(Self::RemoveBg),
+            "upscale" => Some(Self::Upscale),
+            "inpaint" => Some(Self::Inpaint),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
@@ -52,6 +71,65 @@ pub enum LedgerState {
     Reserved,
     Committed,
     Refunded,
+}
+
+impl LedgerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reserved => "reserved",
+            Self::Committed => "committed",
+            Self::Refunded => "refunded",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reserved" => Some(Self::Reserved),
+            "committed" => Some(Self::Committed),
+            "refunded" => Some(Self::Refunded),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionStatus {
+    Incomplete,
+    Trialing,
+    Active,
+    PastDue,
+    Canceled,
+    Unpaid,
+}
+
+impl SubscriptionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::Trialing => "trialing",
+            Self::Active => "active",
+            Self::PastDue => "past_due",
+            Self::Canceled => "canceled",
+            Self::Unpaid => "unpaid",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "incomplete" => Some(Self::Incomplete),
+            "trialing" => Some(Self::Trialing),
+            "active" => Some(Self::Active),
+            "past_due" => Some(Self::PastDue),
+            "canceled" | "cancelled" => Some(Self::Canceled),
+            "unpaid" => Some(Self::Unpaid),
+            _ => None,
+        }
+    }
+
+    pub fn grants_entitlement(self) -> bool {
+        matches!(self, Self::Active | Self::Trialing)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -259,15 +337,133 @@ pub struct TierFeaturesResponse {
     pub local_web_gpu_enabled: bool,
     pub batch_jobs_enabled: bool,
     pub ownership_attestation_required_for_inpaint: bool,
+    pub free_tier_paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntitlementsResponse {
-    pub subject_type: &'static str,
+    pub subject_type: String,
     pub tier: TierName,
     pub quota: QuotaSnapshot,
     pub limits: TierLimitsResponse,
     pub queue_lane: QueueLane,
     pub features: TierFeaturesResponse,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSummaryResponse {
+    pub tier: TierName,
+    pub quota_period: QuotaPeriod,
+    pub quota_limit: u64,
+    pub max_concurrent_jobs: u64,
+    pub queue_lane: QueueLane,
+    pub monthly_price_cents: u32,
+    pub currency: String,
+    pub limits: TierLimitsResponse,
+    pub batch_jobs_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlansListResponse {
+    pub provider: String,
+    pub plans: Vec<PlanSummaryResponse>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCheckoutRequest {
+    pub tier: TierName,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCheckoutResponse {
+    pub provider: String,
+    pub session_id: String,
+    pub checkout_url: String,
+    pub tier: TierName,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePortalResponse {
+    pub provider: String,
+    pub portal_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookAckResponse {
+    pub received: bool,
+    pub status: &'static str,
+    pub event_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageHistoryItem {
+    pub entry_id: String,
+    pub job_id: String,
+    pub operation: String,
+    pub queue_lane: QueueLane,
+    pub state: LedgerState,
+    pub period_key: String,
+    pub refund_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageHistoryResponse {
+    pub items: Vec<UsageHistoryItem>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionRequest {
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResponse {
+    pub subject: String,
+    pub subject_type: String,
+    pub tier: TierName,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveSubscription {
+    pub provider: String,
+    pub provider_customer_id: Option<String>,
+    pub provider_subscription_id: String,
+    pub tier: TierName,
+    pub status: SubscriptionStatus,
+    pub current_period_end: Option<DateTime<Utc>>,
+    pub cancel_at_period_end: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookDomainEvent {
+    pub provider_event_id: String,
+    pub event_type: String,
+    pub subject: Option<String>,
+    pub email: Option<String>,
+    pub provider_customer_id: Option<String>,
+    pub provider_subscription_id: Option<String>,
+    pub tier: Option<TierName>,
+    pub status: Option<SubscriptionStatus>,
+    pub current_period_start: Option<DateTime<Utc>>,
+    pub current_period_end: Option<DateTime<Utc>>,
+    pub cancel_at_period_end: bool,
+    pub actionable: bool,
 }

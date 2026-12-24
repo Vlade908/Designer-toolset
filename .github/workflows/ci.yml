@@ -16,6 +16,20 @@ jobs:
     name: Rust Gateway
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: gdet_test
+          POSTGRES_USER: gdet
+          POSTGRES_PASSWORD: gdet_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gdet -d gdet_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: apps/gateway-rust
@@ -34,7 +48,9 @@ jobs:
       - name: Check all targets
         run: cargo check --all-targets
 
-      - name: Run unit tests
+      - name: Run unit and Postgres integration tests
+        env:
+          TEST_DATABASE_URL: postgres://gdet:gdet_ci_password@127.0.0.1:5432/gdet_test
         run: cargo test
 
   python-worker:

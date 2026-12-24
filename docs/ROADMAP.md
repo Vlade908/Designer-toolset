@@ -17,7 +17,7 @@ flowchart LR
 
 ---
 
-## Fase 0 — Fundação, Governança e PoC Técnica *(Concluída — `0f4a5b5`)*
+## Fase 0 — Fundação, Governança e PoC Técnica *(Concluída — mergeada na `main`)*
 
 **Objetivo:** Estabelecer o esqueleto do monorepo, contratos compartilhados, ambiente local reprodutível, ledger atômico base e validação de segurança/GPU antes das features de produto.
 
@@ -25,14 +25,14 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **0.1 Monorepo & Docker Compose local** | Governança atual | `infra/docker-compose.yml`, `.env.example`, `apps/gateway-rust`, `apps/worker-python`, `apps/web` | `docker compose -f infra/docker-compose.yml up` sobe gateway, worker stub, redis e rustfs saudáveis sem segredos commitados. | Concluído |
 | **0.2 Contratos OpenAPI / JSON Schema + i18n base** | 0.1 | `packages/contracts/`, `apps/web/src/i18n/` | Schemas de `/api/v1` e `Document` (`schemaVersion: "1.0"`) validados; checagem automática de zero strings hardcoded ativa. | Concluído |
-| **0.3 Pipeline de CI (CPU/Stub) + SecOps** | 0.1 | `.github/workflows/ci.yml` | PR roda `clippy`, `ruff`, `mypy`, `tsc`, testes, `cargo audit/deny`, `pip-audit`, `npm audit` e Gitleaks. | Pendente (remoto) |
+| **0.3 Pipeline de CI (CPU/Stub) + SecOps** | 0.1 | `.github/workflows/ci.yml` | PR roda `clippy`, `ruff`, `mypy`, `tsc`, testes, `cargo audit/deny`, `pip-audit`, `npm audit` e Gitleaks. | Concluído (base sem GPU; SecOps pendente) |
 | **0.4 PoC do sanitizador Rust + Storage TTL** | 0.1 | `apps/gateway-rust/src/domain/sanitizer.rs`, `adapters/storage.rs` | Upload streaming bloqueia *image bomb*, remove 100% EXIF/GPS, gera proxy e descarta no RustFS. | Concluído |
 | **0.5 PoC do Ledger Atômico + Entitlements Config** | 0.1 | `apps/gateway-rust/src/domain/ledger.rs`, `infra/config/tiers.local.json` | Teste concorrente com 10 chamadas e cota=1 reserva exatamente 1 job; `Idempotency-Key` evita duplicidade; falha estorna. | Concluído |
 | **0.6 PoC isolada de VRAM (GPU fora do CI)** | 0.1 | `apps/worker-python/` | Benchmark inicial p50/p95/VRAM de `BiRefNet` FP16 ONNX registrado com hash SHA-256. | Em andamento (Fase 1) |
 
 ---
 
-## Fase 1 — MVP Vertical: Upload Sanitizado + Remoção de Fundo (`BiRefNet`) *(Concluída — `6af1aa4`)*
+## Fase 1 — MVP Vertical: Upload Sanitizado + Remoção de Fundo (`BiRefNet`) *(Concluída — mergeada na `main`)*
 
 **Objetivo:** Entregar o primeiro fluxo completo ponta a ponta em produção/staging (desktop e mobile) com camadas imutáveis, SSE resiliente e descarte imediato.
 
@@ -46,7 +46,7 @@ flowchart LR
 
 ---
 
-## Fase 2 — Upscale de Imagens com Tiling + Router LRU-1 *(Concluída — `34012af`)*
+## Fase 2 — Upscale de Imagens com Tiling + Router LRU-1 *(Concluída — mergeada na `main`)*
 
 **Objetivo:** Adicionar Super Resolution (`2x` e `4x`) com `Real-ESRGAN` FP16 (`BSD-3-Clause`), tiling com overlap/blending Hann sem emendas e proteção contra OOM em GPU de 8 GB.
 
@@ -59,30 +59,30 @@ flowchart LR
 
 ---
 
-## Fase 3 — Remoção de Objetos / Limpeza (Inpainting ROI) + Touch UX *(Em implementação — `feat/phase-3-inpaint`)*
+## Fase 3 — Remoção de Objetos / Limpeza (Inpainting ROI) + Touch UX *(Concluída — mergeada na `main`)*
 
-**Objetivo:** Completar o MVP das 3 ferramentas com `LaMa` (`Apache-2.0`), recorte ROI + feathering não destrutivo (`patch` layer), validação de cobertura de máscara por tier e pincel/lupa touch no canvas.
+**Objetivo:** Completar o MVP das 3 ferramentas com `LaMa` (`Apache-2.0`), recorte ROI + feathering não destrutivo (`patch` layer), validação de cobertura de máscara por tier, pincel/lupa touch e pré-visualização circular estilo Photoshop no canvas.
 
 | Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **3.1 Motor de máscara + Touch UX com Lupa (*Loupe*)** | 1.4 | `apps/web/src/canvas/CanvasEngine.ts`, `src/components/CanvasStage.tsx` | Pincel, borracha, tamanho, undo/redo, 2 dedos pinch/pan e lupa `1.8×` deslocada acima do dedo; exporta PNG + ROI `[0..1]`. | Implementado |
-| **3.2 Worker `inpaint` com `LaMa` ROI + Router LRU-1 (3 modelos)** | 0.6, 2.2 | `apps/worker-python/src/gdet_worker/engines/lama_engine.py`, `main.py` | ROI bounding box + `padding=128px`, alinhado 8px, inferência `512×512`, feathering gaussiano -> `patch` layer; SHA-256 verificado. | Implementado |
-| **3.3 Validação de máscara por tier + rota `/composite`** | 3.2 | `apps/gateway-rust/src/domain/sanitizer.rs`, `http/jobs.rs`, `http/assets.rs` | `ownershipAttestation` obrigatório; máscara vazia ou acima de `maxInpaintMaskCoveragePercent` rejeitada antes do ledger; export full-res via `/composite`. | Implementado |
+| **3.1 Motor de máscara + Touch UX com Lupa (*Loupe*) + Cursor** | 1.4 | `apps/web/src/canvas/CanvasEngine.ts`, `src/components/CanvasStage.tsx` | Pincel, borracha, tamanho, undo/redo, 2 dedos pinch/pan, lupa `1.8×` e anel circular duplo escalado por zoom; exporta PNG + ROI `[0..1]`. | Concluído |
+| **3.2 Worker `inpaint` com `LaMa` ROI + Router LRU-1 (3 modelos)** | 0.6, 2.2 | `apps/worker-python/src/gdet_worker/engines/lama_engine.py`, `main.py` | ROI bounding box + `padding=128px`, alinhado 8px, inferência `512×512`, feathering gaussiano -> `patch` layer; SHA-256 verificado. (`259.2 ms` warm na RTX 4060 Ti.) | Concluído |
+| **3.3 Validação de máscara por tier + rota `/composite`** | 3.2 | `apps/gateway-rust/src/domain/sanitizer.rs`, `http/jobs.rs`, `http/assets.rs` | `ownershipAttestation` obrigatório; máscara vazia ou acima de `maxInpaintMaskCoveragePercent` rejeitada antes do ledger; export full-res via `/composite`. | Concluído |
 | **3.4 Auditoria Pré-Lançamento (DAST + Fuzz + E2E Mobile)** | 3.1–3.3 | `tests/`, `docs/SECURITY.md` | ZAP baseline sem achados altos, `cargo-fuzz` limpo, E2E Playwright verde em desktop e mobile, *kill switch* de tier `free` testado. | Pendente |
 
 ---
 
-## Fase 4 — WebGPU Local-First Progressivo & Billing SaaS Freemium
+## Fase 4 — Persistência SaaS, Billing & WebGPU Local-First Progressivo
 
-**Objetivo:** Reduzir drasticamente custo de GPU em servidor via processamento local opcional em desktops capazes e ativar monetização sustentável (`pro`).
+**Objetivo:** Tornar o ledger/sessões/billing duráveis em PostgreSQL 16 (Fase 4.1) e reduzir custo de GPU em servidor via processamento local opcional em desktops capazes (Fase 4.2).
 
-| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Risco Técnico |
+| Tarefa | Dependências | Arquivos/Módulos Impactados | Critério de Aceite | Status / Risco |
 | :--- | :--- | :--- | :--- | :--- |
-| **4.1 Detector Heurístico + Runtime `local_webgpu`** | 1.4 | `apps/web/src/runtime/` | Fallback automático/silencioso para `"server"` quando `!navigator.gpu`, `deviceMemory < 4`, mobile ou erro/OOM/TDR; seletor manual disponível em desktop compatível. | Alto (fragmentação de drivers WebGPU e GPU TDR no Windows). |
-| **4.2 `BiRefNet-lite` ONNX + Cache OPFS** | 4.1 | `apps/web/src/runtime/webgpu/` | Download progressivo sob demanda com verificação de hash e cache OPFS; execução sem custo de servidor em desktops compatíveis. | Alto (tamanho do modelo/tempo de *cold start* e RAM no Safari). |
-| **4.3 Avaliação de Rust `ort` para pós-processamento** | 2.1, 4.1 | `apps/gateway-rust/` ou `crates/imgproc/` | Benchmark comparativo (CPU/latência) de blending de tiles/alpha em Rust vs. Python; adotar apenas se ganho medido justificar. | Médio. |
-| **4.4 Integração de Autenticação & Billing SaaS (`pro`)** | 0.5, 2.3 | `apps/gateway-rust/src/adapters/billing*`, `auth*` | Checkout, webhooks idempotentes, upgrade/downgrade automático do tier no ledger e ativação imediata da fila `jobs:priority`. | Médio (conformidade de gateway de pagamento com política de inpainting). |
-| **4.5 Processamento em Lote (Batch) para `pro`** | 4.4 | `apps/gateway-rust/`, `apps/web/` | Submissão controlada de múltiplos arquivos respeitando concorrência e cota atômica do ledger. | Médio. |
+| **4.1 Persistência PostgreSQL 16, Ledger Durável, Sessões e Billing (`mock` + `stripe`)** | 0.5, 2.3 | `apps/gateway-rust/migrations/`, `src/adapters/db.rs`, `src/adapters/billing.rs`, `src/http/billing.rs`, `infra/docker-compose.yml`, `.github/workflows/ci.yml` | Migrações `sqlx`, `LedgerStore`/`BillingStore`/`SessionStore`, cookie assinado `HttpOnly`, webhooks HMAC anti-replay/idempotentes, `FREE_TIER_PAUSED`, sweeper de órfãos e testes de integração Postgres no CI. | Concluído (`479c425`) |
+| **4.1b UI de Planos, Sessão/Conta & Histórico de Consumo** | 4.1 | `apps/web/src/api/client.ts`, `src/components/BillingModal.tsx`, `src/App.tsx`, `src/i18n/pt-BR.ts` | Modal responsivo com `/billing/plans`, `/billing/checkout` (`Idempotency-Key`), `/billing/portal`, `/auth/session`, `/usage/history` paginado, banner `freeTierPaused` e `credentials: "include"` em todos os `fetch()` / SSE. | Implementado (`feat/phase-4-1b-billing-ui`) |
+| **4.2 Detector Heurístico + Runtime `local_webgpu` & `BiRefNet-lite` OPFS** | 1.4 | `apps/web/src/runtime/` | Fallback automático/silencioso para `"server"` quando `!navigator.gpu`, `deviceMemory < 4`, mobile ou erro/OOM/TDR; cache OPFS verificado por hash. | Alto (fragmentação de drivers WebGPU e GPU TDR no Windows) |
+| **4.3 Avaliação de Rust `ort` para pós-processamento** | 2.1, 4.2 | `apps/gateway-rust/` ou `crates/imgproc/` | Benchmark comparativo (CPU/latência) de blending de tiles/alpha em Rust vs. Python; adotar apenas se ganho medido justificar. | Médio |
+| **4.4 Processamento em Lote (Batch) para `pro`/`studio`** | 4.1 | `apps/gateway-rust/`, `apps/web/` | Submissão controlada de múltiplos arquivos respeitando concorrência e cota atômica do ledger. | Médio |
 
 ---
 

@@ -1,25 +1,24 @@
-mod adapters;
-mod config;
-mod domain;
-mod error;
-mod http;
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::{RwLock, Semaphore};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-use crate::adapters::{
+use gdet_gateway::adapters::{
+    billing::{BillingProvider, MockBillingProvider, StripeBillingProvider},
+    db::PgStore,
     queue::{
         spawn_job_timeout_sweeper, spawn_worker_event_reconciler, InMemoryQueue, JobQueue,
         RedisStreamQueue,
     },
     storage::{InMemoryStorage, ObjectStorage, S3Storage},
 };
-use crate::config::AppConfig;
-use crate::domain::ledger::QuotaLedger;
-use crate::http::{build_router, AppState};
+use gdet_gateway::config::AppConfig;
+use gdet_gateway::domain::billing::{
+    BillingStore, InMemoryBillingStore, InMemorySessionStore, SessionStore,
+};
+use gdet_gateway::domain::ledger::{LedgerStore, QuotaLedger};
+use gdet_gateway::http::{build_router, AppState};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,7 +30,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Arc::new(AppConfig::from_env()?);
-    let ledger = Arc::new(QuotaLedger::new(config.tiers.clone()));
+
+    let (ledger, billing_store, session_store, db_health): (
+        Arc<dyn LedgerStore>,
+        Arc<dyn BillingStore>,
+        Arc<dyn SessionStore>,
+        Option<PgStore>,
+    ) = if config.uses_postgres() {
+        let pg = PgStore::connect(
+            &config.database_url,
+            config.db_max_connections,
+            config.tiers.clone(),
+        )
+        .await?;
+        if config.db_auto_migrate {
+            pg.run_migrations().await?;
+        }
+        pg.sync_plans().await?;
+        tracing::info!("PostgreSQL conectado, migrações e planos sincronizados");
+        let pg_arc = Arc::new(pg.clone());
+        (pg_arc.clone(), pg_arc.clone(), pg_arc, Some(pg))
+    } else {
+        tracing::warn!("DB_BACKEND=memory ativo — estado de cotas/sessões/billing não é durável");
+        (
+            Arc::new(QuotaLedger::new(config.tiers.clone())),
+            Arc::new(InMemoryBillingStore::default()),
+            Arc::new(InMemorySessionStore::default()),
+            None,
+        )
+    };
+
+    let billing_provider: Arc<dyn BillingProvider> =
+        if config.billing_provider.eq_ignore_ascii_case("stripe") {
+            Arc::new(StripeBillingProvider::new(
+                config.billing_webhook_secret.clone(),
+                config.stripe_api_key.clone(),
+            )?)
+        } else {
+            Arc::new(MockBillingProvider::new(
+                config.billing_webhook_secret.clone(),
+            ))
+        };
+
     let assets = Arc::new(RwLock::new(HashMap::new()));
     let jobs = Arc::new(RwLock::new(HashMap::new()));
 
@@ -48,7 +88,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let queue: Arc<dyn JobQueue> = if config.queue_backend.eq_ignore_ascii_case("memory") {
-        Arc::new(InMemoryQueue::default())
+        let q: Arc<dyn JobQueue> = Arc::new(InMemoryQueue::default());
+        spawn_job_timeout_sweeper(
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&q),
+            config.job_timeout_seconds,
+        );
+        q
     } else {
         let redis_queue = Arc::new(RedisStreamQueue::new(
             &config.redis_url,
@@ -75,6 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         config: Arc::clone(&config),
         ledger,
+        billing_store,
+        session_store,
+        billing_provider,
+        db_health,
         storage,
         queue,
         assets,
@@ -84,7 +135,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(config.http_bind).await?;
-    tracing::info!(bind = %config.http_bind, env = %config.app_env, "gdet-gateway iniciado");
+    tracing::info!(
+        bind = %config.http_bind,
+        env = %config.app_env,
+        db_backend = %config.db_backend,
+        billing_provider = %config.billing_provider,
+        "gdet-gateway iniciado"
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

@@ -30,6 +30,7 @@ import {
   uploadMaskBlob,
 } from "./api/client";
 import type { MaskHistoryState } from "./canvas/CanvasEngine";
+import { BillingModal } from "./components/BillingModal";
 import { CanvasStage, type CanvasStageHandle } from "./components/CanvasStage";
 import { errorMessageFromKey, messages } from "./i18n";
 
@@ -53,6 +54,7 @@ function isTerminal(status: JobStatus): boolean {
 
 export function App() {
   const [theme, setTheme] = useState<Theme>("dark");
+  const [billingOpen, setBillingOpen] = useState(false);
   const [entitlements, setEntitlements] = useState<EntitlementsResponse | null>(null);
   const [asset, setAsset] = useState<AssetUploadResponse | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -138,6 +140,23 @@ export function App() {
   );
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const billingStatus = params.get("billing");
+    if (billingStatus === "success" || billingStatus === "cancelled") {
+      setNotice(
+        billingStatus === "success"
+          ? messages.billing.checkoutSuccessNotice
+          : messages.billing.checkoutCancelledNotice,
+      );
+      params.delete("billing");
+      params.delete("session_id");
+      params.delete("tier");
+      params.delete("provider");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, "", nextUrl);
+    }
+
     void refreshEntitlements();
     const persistedAsset = loadActiveAsset();
     if (persistedAsset) {
@@ -325,9 +344,14 @@ export function App() {
       ? estimateUpscaleOutput(asset.width, asset.height, scaleFactor, maxUpscaleMp)
       : null;
 
+  const isFreeTierPaused = Boolean(
+    entitlements?.features.freeTierPaused && entitlements.tier === "free",
+  );
+
   const canRun =
     Boolean(asset) &&
     !uploading &&
+    !isFreeTierPaused &&
     (operation !== "inpaint" || (ownershipAttestation && maskState.hasMask)) &&
     (operation !== "upscale" || !upscaleEstimate?.exceedsTier) &&
     (!job || isTerminal(job.status));
@@ -404,6 +428,19 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setBillingOpen(true)}
+            className="rounded border px-2.5 py-1 text-xs font-medium"
+            style={{
+              borderColor: "var(--border-strong)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {messages.billing.openButton}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             className="rounded border px-2.5 py-1 text-xs font-medium"
             style={{
@@ -416,6 +453,31 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {isFreeTierPaused && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
+          style={{
+            borderColor: "var(--status-warn)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--status-warn)",
+          }}
+        >
+          <span>{messages.billing.freeTierPausedBanner}</span>
+          <button
+            type="button"
+            onClick={() => setBillingOpen(true)}
+            className="rounded border px-2.5 py-1 text-xs font-semibold"
+            style={{
+              borderColor: "var(--status-warn)",
+              color: "var(--status-warn)",
+            }}
+          >
+            {messages.billing.freeTierPausedCta}
+          </button>
+        </div>
+      )}
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 p-4 lg:flex-row">
         <aside className="flex w-full flex-col gap-4 lg:w-80 lg:shrink-0">
@@ -772,6 +834,13 @@ export function App() {
           onProxyError={handleProxyError}
         />
       </main>
+
+      <BillingModal
+        open={billingOpen}
+        entitlements={entitlements}
+        onClose={() => setBillingOpen(false)}
+        onEntitlementsRefresh={refreshEntitlements}
+      />
     </div>
   );
 }

@@ -14,7 +14,10 @@
       "allowedExecutionModes": ["server"],
       "localWebGpuEnabled": false,
       "batchJobsEnabled": false,
-      "ownershipAttestationRequiredForInpaint": true
+      "ownershipAttestationRequiredForInpaint": true,
+      "monthlyPriceCents": 0,
+      "currency": "USD",
+      "providerPriceIds": {}
     },
     "pro": {
       "quotaPeriod": "monthly",
@@ -29,7 +32,13 @@
       "allowedExecutionModes": ["server"],
       "localWebGpuEnabled": false,
       "batchJobsEnabled": false,
-      "ownershipAttestationRequiredForInpaint": true
+      "ownershipAttestationRequiredForInpaint": true,
+      "monthlyPriceCents": 1200,
+      "currency": "USD",
+      "providerPriceIds": {
+        "mock": "mock_price_pro_monthly",
+        "stripe": "price_placeholder_pro_monthly"
+      }
     },
     "studio": {
       "quotaPeriod": "monthly",
@@ -44,7 +53,13 @@
       "allowedExecutionModes": ["server"],
       "localWebGpuEnabled": false,
       "batchJobsEnabled": true,
-      "ownershipAttestationRequiredForInpaint": true
+      "ownershipAttestationRequiredForInpaint": true,
+      "monthlyPriceCents": 2900,
+      "currency": "USD",
+      "providerPriceIds": {
+        "mock": "mock_price_studio_monthly",
+        "stripe": "price_placeholder_studio_monthly"
+      }
     }
   }
 }

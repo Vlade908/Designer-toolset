@@ -16,6 +16,18 @@ pub enum AppError {
         message: String,
     },
     #[error("{message}")]
+    Unauthorized {
+        code: &'static str,
+        message_key: &'static str,
+        message: String,
+    },
+    #[error("{message}")]
+    PaymentRequired {
+        code: &'static str,
+        message_key: &'static str,
+        message: String,
+    },
+    #[error("{message}")]
     NotFound {
         code: &'static str,
         message_key: &'static str,
@@ -56,7 +68,11 @@ pub enum AppError {
 }
 
 impl AppError {
-    pub fn bad_request(code: &'static str, message_key: &'static str, message: impl Into<String>) -> Self {
+    pub fn bad_request(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self::BadRequest {
             code,
             message_key,
@@ -64,7 +80,35 @@ impl AppError {
         }
     }
 
-    pub fn not_found(code: &'static str, message_key: &'static str, message: impl Into<String>) -> Self {
+    pub fn unauthorized(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Unauthorized {
+            code,
+            message_key,
+            message: message.into(),
+        }
+    }
+
+    pub fn payment_required(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::PaymentRequired {
+            code,
+            message_key,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self::NotFound {
             code,
             message_key,
@@ -88,7 +132,11 @@ impl AppError {
         }
     }
 
-    pub fn unprocessable(code: &'static str, message_key: &'static str, message: impl Into<String>) -> Self {
+    pub fn unprocessable(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self::UnprocessableEntity {
             code,
             message_key,
@@ -112,6 +160,18 @@ impl AppError {
         }
     }
 
+    pub fn unavailable_with_code(
+        code: &'static str,
+        message_key: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::ServiceUnavailable {
+            code,
+            message_key,
+            message: message.into(),
+        }
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal {
             message: message.into(),
@@ -121,6 +181,8 @@ impl AppError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
+            Self::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            Self::PaymentRequired { .. } => StatusCode::PAYMENT_REQUIRED,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType { .. } => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -134,6 +196,12 @@ impl AppError {
     pub fn code_and_key(&self) -> (&'static str, &'static str) {
         match self {
             Self::BadRequest {
+                code, message_key, ..
+            }
+            | Self::Unauthorized {
+                code, message_key, ..
+            }
+            | Self::PaymentRequired {
                 code, message_key, ..
             }
             | Self::NotFound {

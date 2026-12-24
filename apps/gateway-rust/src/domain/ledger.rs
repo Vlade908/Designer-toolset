@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::config::{QueueLane, QuotaPeriod, TierName, TiersConfig};
-use crate::domain::models::{LedgerState, QuotaSnapshot};
+use crate::domain::models::{LedgerState, Operation, QuotaSnapshot, UsageHistoryItem};
 use crate::error::AppError;
 
 #[derive(Debug, Clone)]
@@ -15,8 +16,50 @@ pub struct LedgerEntry {
     pub subject: String,
     pub period_key: String,
     pub queue_lane: QueueLane,
+    pub operation: Operation,
     pub state: LedgerState,
     pub refund_reason: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct ReserveOutcome {
+    pub entry: LedgerEntry,
+    pub reused_idempotency: bool,
+}
+
+#[async_trait]
+pub trait LedgerStore: Send + Sync {
+    async fn reserve(
+        &self,
+        subject: &str,
+        tier: TierName,
+        idempotency_key: &str,
+        job_id: &str,
+        operation: Operation,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ReserveOutcome, AppError>;
+
+    async fn commit(&self, entry_id: &str) -> Result<LedgerState, AppError>;
+
+    async fn refund(&self, entry_id: &str, reason: &str) -> Result<LedgerState, AppError>;
+
+    async fn snapshot(&self, subject: &str, tier: TierName) -> Result<QuotaSnapshot, AppError>;
+
+    async fn usage_history(
+        &self,
+        subject: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<UsageHistoryItem>, AppError>;
+
+    async fn sweep_expired_reservations(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<String>, AppError>;
 }
 
 #[derive(Debug, Default)]
@@ -32,12 +75,6 @@ struct LedgerInner {
     idempotency: HashMap<(String, String), String>,
 }
 
-#[derive(Debug)]
-pub struct ReserveOutcome {
-    pub entry: LedgerEntry,
-    pub reused_idempotency: bool,
-}
-
 pub struct QuotaLedger {
     tiers: TiersConfig,
     inner: Mutex<LedgerInner>,
@@ -50,13 +87,18 @@ impl QuotaLedger {
             inner: Mutex::new(LedgerInner::default()),
         }
     }
+}
 
-    pub async fn reserve(
+#[async_trait]
+impl LedgerStore for QuotaLedger {
+    async fn reserve(
         &self,
         subject: &str,
         tier: TierName,
         idempotency_key: &str,
         job_id: &str,
+        operation: Operation,
+        expires_at: DateTime<Utc>,
     ) -> Result<ReserveOutcome, AppError> {
         let policy = self.tiers.policy(tier)?;
         let now = Utc::now();
@@ -98,8 +140,12 @@ impl QuotaLedger {
             subject: subject.to_owned(),
             period_key,
             queue_lane: policy.queue_lane,
+            operation,
             state: LedgerState::Reserved,
             refund_reason: None,
+            expires_at,
+            created_at: now,
+            updated_at: now,
         };
 
         guard.entries.insert(entry_id.clone(), entry.clone());
@@ -111,16 +157,20 @@ impl QuotaLedger {
         })
     }
 
-    pub async fn commit(&self, entry_id: &str) -> Result<LedgerState, AppError> {
+    async fn commit(&self, entry_id: &str) -> Result<LedgerState, AppError> {
         let mut guard = self.inner.lock().await;
         let (subject, period_key, should_move) = {
-            let entry = guard
-                .entries
-                .get_mut(entry_id)
-                .ok_or_else(|| AppError::not_found("LEDGER_NOT_FOUND", "errors.ledger.notFound", "entrada de ledger não encontrada"))?;
+            let entry = guard.entries.get_mut(entry_id).ok_or_else(|| {
+                AppError::not_found(
+                    "LEDGER_NOT_FOUND",
+                    "errors.ledger.notFound",
+                    "entrada de ledger não encontrada",
+                )
+            })?;
             match entry.state {
                 LedgerState::Reserved => {
                     entry.state = LedgerState::Committed;
+                    entry.updated_at = Utc::now();
                     (entry.subject.clone(), entry.period_key.clone(), true)
                 }
                 state => return Ok(state),
@@ -135,17 +185,21 @@ impl QuotaLedger {
         Ok(LedgerState::Committed)
     }
 
-    pub async fn refund(&self, entry_id: &str, reason: &str) -> Result<LedgerState, AppError> {
+    async fn refund(&self, entry_id: &str, reason: &str) -> Result<LedgerState, AppError> {
         let mut guard = self.inner.lock().await;
         let (subject, period_key, should_release) = {
-            let entry = guard
-                .entries
-                .get_mut(entry_id)
-                .ok_or_else(|| AppError::not_found("LEDGER_NOT_FOUND", "errors.ledger.notFound", "entrada de ledger não encontrada"))?;
+            let entry = guard.entries.get_mut(entry_id).ok_or_else(|| {
+                AppError::not_found(
+                    "LEDGER_NOT_FOUND",
+                    "errors.ledger.notFound",
+                    "entrada de ledger não encontrada",
+                )
+            })?;
             match entry.state {
                 LedgerState::Reserved => {
                     entry.state = LedgerState::Refunded;
                     entry.refund_reason = Some(reason.to_owned());
+                    entry.updated_at = Utc::now();
                     (entry.subject.clone(), entry.period_key.clone(), true)
                 }
                 // Não permite estornar uma entrada já confirmada (committed) nem duplicar refund.
@@ -160,7 +214,7 @@ impl QuotaLedger {
         Ok(LedgerState::Refunded)
     }
 
-    pub async fn snapshot(&self, subject: &str, tier: TierName) -> Result<QuotaSnapshot, AppError> {
+    async fn snapshot(&self, subject: &str, tier: TierName) -> Result<QuotaSnapshot, AppError> {
         let policy = self.tiers.policy(tier)?;
         let now = Utc::now();
         let (period_key, reset_at) = period_window(policy.quota_period, now);
@@ -170,7 +224,9 @@ impl QuotaLedger {
             .counters
             .get(&(subject.to_owned(), period_key))
             .map_or((0, 0), |c| (c.committed, c.reserved));
-        let remaining = policy.quota_limit.saturating_sub(used.saturating_add(reserved));
+        let remaining = policy
+            .quota_limit
+            .saturating_sub(used.saturating_add(reserved));
 
         Ok(QuotaSnapshot {
             period: policy.quota_period,
@@ -181,9 +237,81 @@ impl QuotaLedger {
             reset_at,
         })
     }
+
+    async fn usage_history(
+        &self,
+        subject: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<UsageHistoryItem>, AppError> {
+        let guard = self.inner.lock().await;
+        let mut items: Vec<&LedgerEntry> = guard
+            .entries
+            .values()
+            .filter(|e| e.subject == subject)
+            .collect();
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+        let skip = usize::try_from(offset.max(0)).unwrap_or(0);
+        let take = usize::try_from(limit.clamp(1, 100)).unwrap_or(20);
+        Ok(items
+            .into_iter()
+            .skip(skip)
+            .take(take)
+            .map(|e| UsageHistoryItem {
+                entry_id: e.id.clone(),
+                job_id: e.job_id.clone(),
+                operation: e.operation.as_str().to_owned(),
+                queue_lane: e.queue_lane,
+                state: e.state,
+                period_key: e.period_key.clone(),
+                refund_reason: e.refund_reason.clone(),
+                created_at: e.created_at,
+                updated_at: e.updated_at,
+            })
+            .collect())
+    }
+
+    async fn sweep_expired_reservations(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<String>, AppError> {
+        let take = usize::try_from(limit.max(1)).unwrap_or(50);
+        let mut guard = self.inner.lock().await;
+        let expired: Vec<(String, String, String, String)> = guard
+            .entries
+            .values()
+            .filter(|e| e.state == LedgerState::Reserved && e.expires_at < now)
+            .take(take)
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    e.job_id.clone(),
+                    e.subject.clone(),
+                    e.period_key.clone(),
+                )
+            })
+            .collect();
+
+        let mut refunded_jobs = Vec::with_capacity(expired.len());
+        for (entry_id, job_id, subject, period_key) in expired {
+            if let Some(entry) = guard.entries.get_mut(&entry_id) {
+                if entry.state == LedgerState::Reserved {
+                    entry.state = LedgerState::Refunded;
+                    entry.refund_reason = Some("orphan_reservation_timeout".to_owned());
+                    entry.updated_at = now;
+                    let counters = guard.counters.entry((subject, period_key)).or_default();
+                    counters.reserved = counters.reserved.saturating_sub(1);
+                    refunded_jobs.push(job_id);
+                }
+            }
+        }
+        Ok(refunded_jobs)
+    }
 }
 
-fn period_window(period: QuotaPeriod, now: DateTime<Utc>) -> (String, DateTime<Utc>) {
+pub(crate) fn period_window(period: QuotaPeriod, now: DateTime<Utc>) -> (String, DateTime<Utc>) {
     match period {
         QuotaPeriod::Daily => {
             let key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
@@ -232,6 +360,9 @@ mod tests {
                 local_web_gpu_enabled: false,
                 batch_jobs_enabled: false,
                 ownership_attestation_required_for_inpaint: true,
+                monthly_price_cents: 0,
+                currency: "USD".to_owned(),
+                provider_price_ids: HashMap::new(),
             },
         );
         tiers.insert(
@@ -250,12 +381,19 @@ mod tests {
                 local_web_gpu_enabled: false,
                 batch_jobs_enabled: false,
                 ownership_attestation_required_for_inpaint: true,
+                monthly_price_cents: 1200,
+                currency: "USD".to_owned(),
+                provider_price_ids: HashMap::new(),
             },
         );
         TiersConfig {
             schema_version: "1.0".to_owned(),
             tiers,
         }
+    }
+
+    fn future_expiry() -> DateTime<Utc> {
+        Utc::now() + Duration::minutes(30)
     }
 
     #[tokio::test]
@@ -265,8 +403,15 @@ mod tests {
         for i in 0..10 {
             let l = Arc::clone(&ledger);
             tasks.push(tokio::spawn(async move {
-                l.reserve("user-1", TierName::Free, &format!("idem-{i}"), &format!("job-{i}"))
-                    .await
+                l.reserve(
+                    "user-1",
+                    TierName::Free,
+                    &format!("idem-{i}"),
+                    &format!("job-{i}"),
+                    Operation::RemoveBg,
+                    future_expiry(),
+                )
+                .await
             }));
         }
 
@@ -287,8 +432,26 @@ mod tests {
     #[tokio::test]
     async fn idempotency_key_avoids_double_debit() {
         let ledger = QuotaLedger::new(test_tiers(5, 5));
-        let first = ledger.reserve("user-2", TierName::Free, "idem-same", "job-a").await;
-        let second = ledger.reserve("user-2", TierName::Free, "idem-same", "job-b").await;
+        let first = ledger
+            .reserve(
+                "user-2",
+                TierName::Free,
+                "idem-same",
+                "job-a",
+                Operation::Upscale,
+                future_expiry(),
+            )
+            .await;
+        let second = ledger
+            .reserve(
+                "user-2",
+                TierName::Free,
+                "idem-same",
+                "job-b",
+                Operation::Upscale,
+                future_expiry(),
+            )
+            .await;
         assert!(first.is_ok());
         assert!(second.is_ok());
         if let (Ok(r1), Ok(r2)) = (first, second) {
@@ -308,7 +471,16 @@ mod tests {
     #[tokio::test]
     async fn refund_restores_remaining_quota_and_is_idempotent() {
         let ledger = QuotaLedger::new(test_tiers(2, 2));
-        let reserved = ledger.reserve("user-3", TierName::Free, "idem-r", "job-r").await;
+        let reserved = ledger
+            .reserve(
+                "user-3",
+                TierName::Free,
+                "idem-r",
+                "job-r",
+                Operation::Inpaint,
+                future_expiry(),
+            )
+            .await;
         assert!(reserved.is_ok());
         if let Ok(out) = reserved {
             let s1 = ledger.refund(&out.entry.id, "worker_failed").await;
@@ -329,7 +501,16 @@ mod tests {
     #[tokio::test]
     async fn commit_finalizes_reservation_and_blocks_subsequent_refund() {
         let ledger = QuotaLedger::new(test_tiers(2, 2));
-        let reserved = ledger.reserve("user-4", TierName::Free, "idem-c", "job-c").await;
+        let reserved = ledger
+            .reserve(
+                "user-4",
+                TierName::Free,
+                "idem-c",
+                "job-c",
+                Operation::RemoveBg,
+                future_expiry(),
+            )
+            .await;
         assert!(reserved.is_ok());
         if let Ok(out) = reserved {
             let c = ledger.commit(&out.entry.id).await;
@@ -350,8 +531,26 @@ mod tests {
     #[tokio::test]
     async fn tier_policies_route_free_to_standard_and_pro_to_priority() {
         let ledger = QuotaLedger::new(test_tiers(5, 5));
-        let free = ledger.reserve("u-free", TierName::Free, "i1", "j1").await;
-        let pro = ledger.reserve("u-pro", TierName::Pro, "i2", "j2").await;
+        let free = ledger
+            .reserve(
+                "u-free",
+                TierName::Free,
+                "i1",
+                "j1",
+                Operation::RemoveBg,
+                future_expiry(),
+            )
+            .await;
+        let pro = ledger
+            .reserve(
+                "u-pro",
+                TierName::Pro,
+                "i2",
+                "j2",
+                Operation::RemoveBg,
+                future_expiry(),
+            )
+            .await;
         assert!(free.is_ok());
         assert!(pro.is_ok());
         if let (Ok(f), Ok(p)) = (free, pro) {

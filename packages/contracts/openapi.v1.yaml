@@ -19,12 +19,116 @@ paths:
 
   /readyz:
     get:
-      summary: Readiness probe (verifica Redis e Storage)
+      summary: Readiness probe (verifica Postgres, Redis e Storage)
       responses:
         "200":
           description: Dependências saudáveis
         "503":
           description: Uma ou mais dependências indisponíveis
+
+  /api/v1/auth/session:
+    post:
+      summary: Emite sessão assinada HttpOnly (anônima free ou conta vinculada por email)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                displayName: { type: string }
+      responses:
+        "201":
+          description: Sessão criada com cookie gdet_session HttpOnly
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionResponse"
+
+  /api/v1/billing/plans:
+    get:
+      summary: Catálogo público de planos e preços configurados (sem hardcode)
+      responses:
+        "200":
+          description: Lista de planos configurados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlansListResponse"
+
+  /api/v1/billing/checkout:
+    post:
+      summary: Cria sessão de checkout no provedor ativo (mock ou stripe)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier]
+              properties:
+                tier: { type: string, enum: [pro, studio] }
+                email: { type: string, format: email }
+      responses:
+        "200":
+          description: Sessão de checkout criada
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/billing/portal:
+    post:
+      summary: Gera URL do portal de gerenciamento de assinatura
+      responses:
+        "200":
+          description: URL do portal retornada
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/billing/webhooks/{provider}:
+    post:
+      summary: Receptor assinado HMAC e idempotente de webhooks de billing (mock | stripe)
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string, enum: [mock, stripe] }
+      responses:
+        "200":
+          description: Evento processado, ignorado ou duplicate_ignored
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/usage/history:
+    get:
+      summary: Histórico paginado de consumo no ledger do próprio sujeito (anti-IDOR)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Página de entradas do ledger (sem dados de imagem)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageHistoryResponse"
 
   /api/v1/entitlements/me:
     get:
@@ -356,3 +460,55 @@ components:
         errorCode: { type: ["string", "null"] }
         result: { type: ["object", "null"] }
         expiresAt: { type: string, format: date-time }
+
+    SessionResponse:
+      type: object
+      required: [subject, subjectType, tier, expiresAt]
+      properties:
+        subject: { type: string }
+        subjectType: { type: string, enum: [anonymous_session, authenticated_account] }
+        tier: { type: string, enum: [free, pro, studio] }
+        expiresAt: { type: string, format: date-time }
+
+    PlansListResponse:
+      type: object
+      required: [provider, plans]
+      properties:
+        provider: { type: string, enum: [mock, stripe] }
+        plans:
+          type: array
+          items:
+            type: object
+            required: [tier, quotaPeriod, quotaLimit, maxConcurrentJobs, queueLane, monthlyPriceCents, currency]
+            properties:
+              tier: { type: string, enum: [free, pro, studio] }
+              quotaPeriod: { type: string, enum: [daily, monthly] }
+              quotaLimit: { type: integer }
+              maxConcurrentJobs: { type: integer }
+              queueLane: { type: string, enum: [priority, standard] }
+              monthlyPriceCents: { type: integer }
+              currency: { type: string }
+              limits: { type: object }
+              batchJobsEnabled: { type: boolean }
+
+    UsageHistoryResponse:
+      type: object
+      required: [items, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [entryId, jobId, operation, queueLane, state, periodKey, createdAt, updatedAt]
+            properties:
+              entryId: { type: string }
+              jobId: { type: string }
+              operation: { type: string, enum: [remove_bg, upscale, inpaint] }
+              queueLane: { type: string, enum: [priority, standard] }
+              state: { type: string, enum: [reserved, committed, refunded] }
+              periodKey: { type: string }
+              refundReason: { type: ["string", "null"] }
+              createdAt: { type: string, format: date-time }
+              updatedAt: { type: string, format: date-time }
+        limit: { type: integer }
+        offset: { type: integer }

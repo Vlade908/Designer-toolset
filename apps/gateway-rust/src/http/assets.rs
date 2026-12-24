@@ -21,7 +21,7 @@ pub async fn upload_asset(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<AssetUploadResponse>), AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let policy = state.config.tiers.policy(identity.tier)?;
     let max_bytes = policy.max_upload_bytes;
     let max_mp = policy.max_input_megapixels;
@@ -164,7 +164,7 @@ pub async fn get_asset(
     Path(asset_id): Path<String>,
     Query(query): Query<AssetDownloadQuery>,
 ) -> Result<Response, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let record = {
         let guard = state.assets.read().await;
         guard.get(&asset_id).cloned()
@@ -241,7 +241,7 @@ pub async fn get_asset_proxy(
     Path(asset_id): Path<String>,
     Query(query): Query<ProxyQuery>,
 ) -> Result<Response, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let record = {
         let guard = state.assets.read().await;
         guard.get(&asset_id).cloned()
@@ -298,7 +298,7 @@ pub async fn delete_asset(
     headers: HeaderMap,
     Path(asset_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
 
     let (primary, proxy) = {
         let mut guard = state.assets.write().await;
@@ -342,7 +342,7 @@ pub async fn export_transparent_png(
     Path(asset_id): Path<String>,
     Query(query): Query<ExportQuery>,
 ) -> Result<Response, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let now = Utc::now();
 
     let (source_rec, mask_rec) = {
@@ -415,7 +415,7 @@ pub async fn export_patch_composite_png(
     Path(asset_id): Path<String>,
     Query(query): Query<CompositeQuery>,
 ) -> Result<Response, AppError> {
-    let identity = resolve_identity(&headers, &state.config);
+    let identity = resolve_identity(&headers, &state).await?;
     let now = Utc::now();
 
     let (source_rec, patch_rec) = {

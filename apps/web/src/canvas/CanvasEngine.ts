@@ -261,7 +261,7 @@ export class CanvasEngine {
   }
 
   public async setProxyFromUrl(url: string): Promise<void> {
-    const response = await fetch(url);
+    const response = await fetch(url, { credentials: "include" });
     if (!response.ok) {
       throw new Error(`proxy fetch failed: ${response.status}`);
     }
@@ -292,7 +292,7 @@ export class CanvasEngine {
       return;
     }
 
-    const response = await fetch(url);
+    const response = await fetch(url, { credentials: "include" });
     if (!response.ok) {
       throw new Error(`result fetch failed: ${response.status}`);
     }

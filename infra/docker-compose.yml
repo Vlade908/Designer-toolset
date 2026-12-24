@@ -1,6 +1,34 @@
 name: gdet-local
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-gdet}
+      POSTGRES_USER: ${POSTGRES_USER:-gdet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gdet_local_dev}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks:
+      - gdet-internal
+    ports:
+      - "127.0.0.1:5432:5432"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gdet} -d ${POSTGRES_DB:-gdet}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "no", "--save", ""]
@@ -112,6 +140,8 @@ services:
       context: ../apps/gateway-rust
       dockerfile: Dockerfile
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       s3-init:
@@ -121,6 +151,18 @@ services:
       HTTP_BIND: 0.0.0.0:8080
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
       TIERS_CONFIG_PATH: /etc/gdet/tiers.json
+      DB_BACKEND: ${DB_BACKEND:-postgres}
+      DATABASE_URL: postgres://${POSTGRES_USER:-gdet}:${POSTGRES_PASSWORD:-gdet_local_dev}@postgres:5432/${POSTGRES_DB:-gdet}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-10}
+      DB_AUTO_MIGRATE: ${DB_AUTO_MIGRATE:-true}
+      SESSION_SIGNING_SECRET: ${SESSION_SIGNING_SECRET:-dev_local_session_secret_change_me}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-2592000}
+      FREE_TIER_PAUSED: ${FREE_TIER_PAUSED:-false}
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-mock}
+      BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:-dev_local_webhook_secret_change_me}
+      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
+      BILLING_SUCCESS_URL: ${BILLING_SUCCESS_URL:-http://localhost:5173/?billing=success}
+      BILLING_CANCEL_URL: ${BILLING_CANCEL_URL:-http://localhost:5173/?billing=cancelled}
       STORAGE_BACKEND: s3
       S3_ENDPOINT: http://s3:9000
       S3_BUCKET: ${S3_BUCKET:-gdet-ephemeral}
@@ -192,4 +234,5 @@ networks:
     driver: bridge
 
 volumes:
+  pg-data:
   s3-data:

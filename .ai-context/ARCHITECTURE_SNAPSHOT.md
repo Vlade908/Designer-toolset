@@ -37,7 +37,13 @@ Python Worker Isolado (apps/worker-python: non-root, RO rootfs, ZERO egress)
 
 | Método e Rota | Propósito | Regras-Chave |
 | :--- | :--- | :--- |
-| `GET /api/v1/entitlements/me` | Tier atual, saldo, limites configurados e features | Fonte única de verdade para UI |
+| `GET /api/v1/entitlements/me` | Tier atual, saldo, limites configurados e features | Fonte única de verdade para UI; emite sessão `HttpOnly` fora de `local` |
+| `POST /api/v1/auth/session` | Cria sessão anônima assinada (`HttpOnly`) ou conta local | Cookie `gdet_session` assinado via HMAC-SHA256 |
+| `GET /api/v1/billing/plans` | Catálogo público de planos e preços configurados | Sem hardcode; lido de `tiers.*.json` / Postgres `plans` |
+| `POST /api/v1/billing/checkout` | Inicia sessão de checkout (`mock` \| `stripe`) | Exige `Idempotency-Key` e identidade válida |
+| `POST /api/v1/billing/portal` | Gera URL de gerenciamento de assinatura | Usa `provider_customer_id` ativo |
+| `POST /api/v1/billing/webhooks/{provider}` | Receptor assinado e idempotente (`mock` \| `stripe`) | Verifica HMAC anti-replay (`<= 300s`), `256 KiB` máx., dedup SQL |
+| `GET /api/v1/usage/history` | Histórico paginado de consumo do próprio `subject` | Anti-IDOR; zero dados de imagem |
 | `POST /api/v1/assets/upload` | Upload streaming + sanitização + proxy | Magic bytes, teto MP/MB, strip EXIF/GPS |
 | `POST /api/v1/jobs` | Enfileira job e reserva cota no ledger | `Idempotency-Key` obrigatório; `202 Accepted`; `ownershipAttestation` p/ `inpaint` |
 | `GET /api/v1/jobs/{jobId}` | Hidratação após troca de aba/bloqueio | Verifica `owner_subject` (anti-IDOR) |
