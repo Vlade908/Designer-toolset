@@ -242,6 +242,8 @@ export class CanvasEngine {
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDistance: number | null = null;
   private rafPending = false;
+  private proxyLoadSeq = 0;
+  private disposed = false;
 
   private readonly onZoomChange?: (zoomPercent: number) => void;
   private readonly onMaskStateChange?: (state: MaskHistoryState) => void;
@@ -261,12 +263,18 @@ export class CanvasEngine {
   }
 
   public async setProxyFromUrl(url: string): Promise<void> {
-    const response = await fetch(url, url.startsWith("blob:") ? undefined : { credentials: "include" });
+    const seq = ++this.proxyLoadSeq;
+    const isLocalUrl = url.startsWith("blob:") || url.startsWith("data:");
+    const response = await fetch(url, isLocalUrl ? undefined : { credentials: "include" });
     if (!response.ok) {
       throw new Error(`proxy fetch failed: ${response.status}`);
     }
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
+    if (this.disposed || seq !== this.proxyLoadSeq) {
+      bitmap.close();
+      return;
+    }
     this.replaceBitmap(bitmap);
     this.initMaskLayer(bitmap.width, bitmap.height);
     this.rebuildComposite();
@@ -292,7 +300,8 @@ export class CanvasEngine {
       return;
     }
 
-    const response = await fetch(url, url.startsWith("blob:") ? undefined : { credentials: "include" });
+    const isLocalUrl = url.startsWith("blob:") || url.startsWith("data:");
+    const response = await fetch(url, isLocalUrl ? undefined : { credentials: "include" });
     if (!response.ok) {
       throw new Error(`result fetch failed: ${response.status}`);
     }
@@ -416,6 +425,7 @@ export class CanvasEngine {
   }
 
   public clear(): void {
+    this.proxyLoadSeq += 1;
     this.userInteracted = false;
     this.resultLayerKind = null;
     this.patchPlacement = null;
@@ -485,6 +495,8 @@ export class CanvasEngine {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.proxyLoadSeq += 1;
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointermove", this.handlePointerMove);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);

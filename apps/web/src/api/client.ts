@@ -247,6 +247,24 @@ export function canManageSubscription(tier: TierName): boolean {
   return tier !== "free";
 }
 
+export function resolveAssetUrl(
+  url: string | null | undefined,
+  apiBase = API_BASE,
+): string | null {
+  if (!url) return null;
+  if (
+    url.startsWith("blob:") ||
+    url.startsWith("data:") ||
+    /^https?:\/\//i.test(url)
+  ) {
+    return url;
+  }
+  const trimmedBase = apiBase.replace(/\/+$/, "");
+  if (!trimmedBase) return url;
+  const normalizedPath = url.startsWith("/") ? url : `/${url}`;
+  return `${trimmedBase}${normalizedPath}`;
+}
+
 export function getAssetUrl(assetId: string): string {
   return `${API_BASE}/api/v1/assets/${encodeURIComponent(assetId)}`;
 }
@@ -289,7 +307,11 @@ export async function uploadMaskBlob(blob: Blob): Promise<AssetUploadResponse> {
     credentials: "include",
     body: form,
   });
-  return parseOrThrow<AssetUploadResponse>(res);
+  const data = await parseOrThrow<AssetUploadResponse>(res);
+  return {
+    ...data,
+    proxyUrl: resolveAssetUrl(data.proxyUrl) ?? data.proxyUrl,
+  };
 }
 
 export function estimateUpscaleOutput(
@@ -482,7 +504,11 @@ export async function uploadAsset(file: File): Promise<AssetUploadResponse> {
     credentials: "include",
     body: form,
   });
-  return parseOrThrow<AssetUploadResponse>(res);
+  const data = await parseOrThrow<AssetUploadResponse>(res);
+  return {
+    ...data,
+    proxyUrl: resolveAssetUrl(data.proxyUrl) ?? data.proxyUrl,
+  };
 }
 
 export async function deleteAsset(assetId: string): Promise<void> {
