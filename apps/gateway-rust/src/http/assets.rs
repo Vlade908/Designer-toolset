@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{Multipart, Path, Query, State},
+    extract::{multipart::MultipartError, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -15,6 +15,33 @@ use crate::domain::sanitizer::{
 };
 use crate::error::AppError;
 use crate::http::{resolve_identity, AppState};
+
+fn map_multipart_error(
+    err: MultipartError,
+    stage: &'static str,
+    code: &'static str,
+    message_key: &'static str,
+) -> AppError {
+    let status = err.status();
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        tracing::warn!(
+            stage,
+            status = %status,
+            "upload multipart excedeu limite de tamanho do corpo"
+        );
+        return AppError::payload_too_large(
+            "errors.upload.tooLarge",
+            "upload excede o limite do tier",
+        );
+    }
+    tracing::warn!(
+        stage,
+        status = %status,
+        reason = %err.body_text(),
+        "falha ao ler stream multipart de upload"
+    );
+    AppError::bad_request(code, message_key, "falha ao ler stream")
+}
 
 pub async fn upload_asset(
     State(state): State<AppState>,
@@ -34,20 +61,26 @@ pub async fn upload_asset(
         proxy_hint_mobile = lower.contains("mobile") || lower.contains("android") || lower.contains("iphone");
     }
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| AppError::bad_request("INVALID_MULTIPART", "errors.upload.invalidMultipart", "multipart inválido"))?
-    {
+    while let Some(mut field) = multipart.next_field().await.map_err(|err| {
+        map_multipart_error(
+            err,
+            "next_field",
+            "INVALID_MULTIPART",
+            "errors.upload.invalidMultipart",
+        )
+    })? {
         if field.name() != Some("file") {
             continue;
         }
         let mut buf = Vec::new();
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|_| AppError::bad_request("INVALID_UPLOAD_STREAM", "errors.upload.streamError", "falha ao ler stream"))?
-        {
+        while let Some(chunk) = field.chunk().await.map_err(|err| {
+            map_multipart_error(
+                err,
+                "chunk",
+                "INVALID_UPLOAD_STREAM",
+                "errors.upload.streamError",
+            )
+        })? {
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(AppError::payload_too_large(
                     "errors.upload.tooLarge",

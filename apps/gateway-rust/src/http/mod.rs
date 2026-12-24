@@ -34,6 +34,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const SESSION_COOKIE_NAME: &str = "gdet_session";
 const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+const DEFAULT_FALLBACK_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+const MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -251,6 +253,20 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES));
 
+    let max_tier_upload_bytes = state
+        .config
+        .tiers
+        .ordered_tiers()
+        .into_iter()
+        .map(|(_, policy)| policy.max_upload_bytes)
+        .max()
+        .unwrap_or(DEFAULT_FALLBACK_UPLOAD_BYTES);
+    let upload_body_limit = max_tier_upload_bytes.saturating_add(MULTIPART_OVERHEAD_BYTES);
+
+    let upload_route = Router::new()
+        .route("/api/v1/assets/upload", post(assets::upload_asset))
+        .layer(DefaultBodyLimit::max(upload_body_limit));
+
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
@@ -260,7 +276,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/billing/checkout", post(billing::create_checkout))
         .route("/api/v1/billing/portal", post(billing::create_portal))
         .route("/api/v1/usage/history", get(billing::usage_history))
-        .route("/api/v1/assets/upload", post(assets::upload_asset))
         .route(
             "/api/v1/assets/{asset_id}",
             get(assets::get_asset).delete(assets::delete_asset),
@@ -283,6 +298,7 @@ pub fn build_router(state: AppState) -> Router {
             get(jobs::get_job).delete(jobs::cancel_job),
         )
         .route("/api/v1/jobs/{job_id}/events", get(jobs::job_events_sse))
+        .merge(upload_route)
         .merge(webhook_route)
         .layer(cors)
         .layer(SetResponseHeaderLayer::overriding(
@@ -377,5 +393,140 @@ mod tests {
         assert!(local_none.as_deref().is_some_and(|v| {
             v.contains("HttpOnly") && v.contains("SameSite=None") && v.contains("; Secure")
         }));
+    }
+
+    fn build_upload_test_router(max_upload_bytes: usize) -> Router {
+        use crate::adapters::{
+            billing::MockBillingProvider, queue::InMemoryQueue, storage::InMemoryStorage,
+        };
+        use crate::config::{QueueLane, QuotaPeriod, TierPolicy};
+        use crate::domain::{
+            billing::{InMemoryBillingStore, InMemorySessionStore},
+            ephemeral::InMemoryEphemeralStore,
+            ledger::QuotaLedger,
+        };
+
+        let mut tiers_map = HashMap::new();
+        tiers_map.insert(
+            "free".to_owned(),
+            TierPolicy {
+                quota_period: QuotaPeriod::Daily,
+                quota_limit: 10,
+                max_upload_bytes,
+                max_input_megapixels: 12,
+                max_upscale_output_megapixels: 16,
+                max_inpaint_mask_coverage_percent: 35,
+                allowed_upscale_factors: vec![2, 4],
+                max_concurrent_jobs: 1,
+                queue_lane: QueueLane::Standard,
+                allowed_execution_modes: vec!["server".to_owned()],
+                local_web_gpu_enabled: false,
+                batch_jobs_enabled: false,
+                ownership_attestation_required_for_inpaint: true,
+                monthly_price_cents: 0,
+                currency: "USD".to_owned(),
+                provider_price_ids: HashMap::new(),
+            },
+        );
+        let tiers = TiersConfig {
+            schema_version: "1.0".to_owned(),
+            tiers: tiers_map,
+        };
+        let mut config = test_config("local", CookieSameSite::Lax);
+        config.tiers = tiers.clone();
+
+        let state = AppState {
+            config: Arc::new(config),
+            ledger: Arc::new(QuotaLedger::new(tiers)),
+            billing_store: Arc::new(InMemoryBillingStore::default()),
+            session_store: Arc::new(InMemorySessionStore::default()),
+            billing_provider: Arc::new(MockBillingProvider::new(
+                DEFAULT_BILLING_WEBHOOK_SECRET.to_owned(),
+            )),
+            db_health: None,
+            storage: Arc::new(InMemoryStorage::default()),
+            queue: Arc::new(InMemoryQueue::default()),
+            ephemeral: Arc::new(InMemoryEphemeralStore::default()),
+            sanitizer_semaphore: Arc::new(Semaphore::new(2)),
+        };
+
+        build_router(state)
+    }
+
+    fn build_multipart_body(boundary: &str, file_bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(file_bytes.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    #[tokio::test]
+    async fn upload_route_accepts_multipart_above_axum_2mb_default() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let router = build_upload_test_router(3 * 1024 * 1024);
+        let boundary = "gdettestboundary2mb";
+        let payload = vec![b'x'; 2 * 1024 * 1024 + 512 * 1024];
+        let body = build_multipart_body(boundary, &payload);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/assets/upload")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body));
+
+        let Ok(request) = req else {
+            assert!(false, "falha ao construir request multipart");
+            return;
+        };
+
+        let response = router.oneshot(request).await;
+        assert_eq!(
+            response.ok().map(|r| r.status()),
+            Some(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_route_maps_body_limit_error_to_payload_too_large() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let router = build_upload_test_router(256 * 1024);
+        let boundary = "gdettestboundary413";
+        let payload = vec![b'x'; 1536 * 1024];
+        let body = build_multipart_body(boundary, &payload);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/assets/upload")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body));
+
+        let Ok(request) = req else {
+            assert!(false, "falha ao construir request multipart");
+            return;
+        };
+
+        let response = router.oneshot(request).await;
+        assert_eq!(
+            response.ok().map(|r| r.status()),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
     }
 }
