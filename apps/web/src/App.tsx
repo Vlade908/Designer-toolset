@@ -40,6 +40,7 @@ import {
   type WebGpuCapability,
 } from "./runtime/capabilities";
 import {
+  composeLocalPatchPng,
   composeLocalTransparentPng,
   createLocalProxyPreview,
   LocalInferenceError,
@@ -61,8 +62,12 @@ import {
   ModelIntegrityError,
 } from "./runtime/modelCache";
 import {
+  getLocalModelForOperation,
   isLocalWebGpuFlagEnabled,
   LOCAL_BIREFNET_LITE_MODEL,
+  LOCAL_LAMA_INPAINT_MODEL,
+  LOCAL_REALESRGAN_X4_MODEL,
+  type LocalModelSpec,
 } from "./runtime/modelCatalog";
 
 type Theme = "dark" | "light";
@@ -98,6 +103,8 @@ export function App() {
   const [localRasterBlob, setLocalRasterBlob] = useState<Blob | null>(null);
   const [localRasterUrl, setLocalRasterUrl] = useState<string | null>(null);
   const [localRasterProxyUrl, setLocalRasterProxyUrl] = useState<string | null>(null);
+  const [localPatchBlob, setLocalPatchBlob] = useState<Blob | null>(null);
+  const [localPatchUrl, setLocalPatchUrl] = useState<string | null>(null);
   const [localExportBusy, setLocalExportBusy] = useState(false);
 
   const [uploading, setUploading] = useState(false);
@@ -107,24 +114,31 @@ export function App() {
 
   const [operation, setOperation] = useState<Operation>("remove_bg");
   const [scaleFactor, setScaleFactor] = useState<2 | 4>(2);
-  const [upscaleMode, setUpscaleMode] = useState<"server" | "local_fallback">("server");
+  const [upscaleMode, setUpscaleMode] = useState<"server" | "local_webgpu" | "local_fallback">(
+    "server",
+  );
   const [upscaleSharpen, setUpscaleSharpen] = useState(true);
   const [cloudWorkerOfflineDetected, setCloudWorkerOfflineDetected] = useState(false);
   const [ownershipAttestation, setOwnershipAttestation] = useState(false);
   const [simulateFailure, setSimulateFailure] = useState(false);
 
-  // Fase 4.2: WebGPU local-first (opt-in antes de baixar pesos)
+  // Inferência local WebGPU (opt-in por operação antes de baixar pesos)
   const [webgpuCap, setWebgpuCap] = useState<WebGpuCapability | null>(null);
-  const [webgpuDegraded, setWebgpuDegraded] = useState(false);
+  const [webgpuDegradedByOp, setWebgpuDegradedByOp] = useState<Record<Operation, boolean>>({
+    remove_bg: false,
+    upscale: false,
+    inpaint: false,
+  });
   const [executionPref, setExecutionPref] = useState<"local_webgpu" | "server">("server");
-  const [modelCacheInfo, setModelCacheInfo] = useState<CachedModelInfo>({
-    cached: false,
-    sizeBytes: 0,
+  const [modelCacheByOp, setModelCacheByOp] = useState<Record<Operation, CachedModelInfo>>({
+    remove_bg: { cached: false, sizeBytes: 0 },
+    upscale: { cached: false, sizeBytes: 0 },
+    inpaint: { cached: false, sizeBytes: 0 },
   });
   const [modelDownloading, setModelDownloading] = useState(false);
   const [modelDownloadPercent, setModelDownloadPercent] = useState(0);
   const [clearingCache, setClearingCache] = useState(false);
-  const [localSessionWarmed, setLocalSessionWarmed] = useState(false);
+  const [warmedModelId, setWarmedModelId] = useState<string | null>(null);
 
   const [job, setJob] = useState<ActiveJobView | null>(null);
   const [activeResult, setActiveResult] = useState<JobResult | null>(null);
@@ -149,6 +163,7 @@ export function App() {
   const localMaskUrlRef = useRef<string | null>(null);
   const localRasterUrlRef = useRef<string | null>(null);
   const localRasterProxyUrlRef = useRef<string | null>(null);
+  const localPatchUrlRef = useRef<string | null>(null);
 
   const revokeLocalProxy = useCallback(() => {
     if (localProxyUrlRef.current) {
@@ -180,6 +195,15 @@ export function App() {
     setLocalRasterProxyUrl(null);
   }, []);
 
+  const revokeLocalPatch = useCallback(() => {
+    if (localPatchUrlRef.current) {
+      URL.revokeObjectURL(localPatchUrlRef.current);
+      localPatchUrlRef.current = null;
+    }
+    setLocalPatchBlob(null);
+    setLocalPatchUrl(null);
+  }, []);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
@@ -194,9 +218,18 @@ export function App() {
   }, []);
 
   const refreshModelCacheInfo = useCallback(async () => {
-    const info = await getCachedModelInfo(LOCAL_BIREFNET_LITE_MODEL);
-    setModelCacheInfo(info);
-    return info;
+    const [rmBg, up, inp] = await Promise.all([
+      getCachedModelInfo(LOCAL_BIREFNET_LITE_MODEL),
+      getCachedModelInfo(LOCAL_REALESRGAN_X4_MODEL),
+      getCachedModelInfo(LOCAL_LAMA_INPAINT_MODEL),
+    ]);
+    const next: Record<Operation, CachedModelInfo> = {
+      remove_bg: rmBg,
+      upscale: up,
+      inpaint: inp,
+    };
+    setModelCacheByOp(next);
+    return next;
   }, []);
 
   useEffect(() => {
@@ -335,18 +368,36 @@ export function App() {
       revokeLocalProxy();
       revokeLocalMask();
       revokeLocalRaster();
+      revokeLocalPatch();
     };
-  }, [attachSse, refreshEntitlements, revokeLocalProxy, revokeLocalMask, revokeLocalRaster]);
+  }, [
+    attachSse,
+    refreshEntitlements,
+    revokeLocalProxy,
+    revokeLocalMask,
+    revokeLocalRaster,
+    revokeLocalPatch,
+  ]);
+
+  const activeLocalModel: LocalModelSpec = getLocalModelForOperation(operation);
+  const activeModelCacheInfo = modelCacheByOp[operation];
+  const activeOpDegraded = webgpuDegradedByOp[operation];
+  const activeOpPref =
+    operation === "upscale"
+      ? upscaleMode === "local_webgpu"
+        ? "local_webgpu"
+        : "server"
+      : executionPref;
 
   const entitlementAllowsWebGpu = entitlements ? entitlements.features.localWebGpuEnabled : true;
   const canUseLocalWebGpu = Boolean(
-    webgpuCap?.supported && !webgpuDegraded && entitlementAllowsWebGpu,
+    webgpuCap?.supported && !activeOpDegraded && entitlementAllowsWebGpu,
   );
   const effectiveExecutionMode = resolveExecutionMode({
     operation,
-    preference: executionPref,
+    preference: activeOpPref,
     webgpuSupported: Boolean(webgpuCap?.supported),
-    webgpuDegraded,
+    webgpuDegraded: activeOpDegraded,
     entitlementAllowed: entitlementAllowsWebGpu,
   });
   const isFreeTierPaused = Boolean(
@@ -378,6 +429,7 @@ export function App() {
     setNotice(null);
     revokeLocalMask();
     revokeLocalRaster();
+    revokeLocalPatch();
     revokeLocalProxy();
     saveActiveResult(null);
     setActiveResult(null);
@@ -389,7 +441,7 @@ export function App() {
     // No modo Local · WebGPU ou fallback local de upscale, mantém a imagem 100% local.
     if (
       effectiveExecutionMode === "local_webgpu" ||
-      (operation === "upscale" && upscaleMode === "local_fallback")
+      (operation === "upscale" && upscaleMode !== "server")
     ) {
       try {
         const preview = await createLocalProxyPreview(file, 2048);
@@ -439,6 +491,7 @@ export function App() {
       revokeLocalProxy();
       revokeLocalMask();
       revokeLocalRaster();
+      revokeLocalPatch();
       saveActiveAsset(null);
       saveActiveResult(null);
       saveActiveJobId(null);
@@ -462,6 +515,7 @@ export function App() {
     revokeLocalProxy();
     revokeLocalMask();
     revokeLocalRaster();
+    revokeLocalPatch();
     saveActiveAsset(null);
     saveActiveResult(null);
     setActiveResult(null);
@@ -469,15 +523,17 @@ export function App() {
     setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
     setLocalFile(null);
     setAsset(null);
-  }, [revokeLocalMask, revokeLocalProxy, revokeLocalRaster]);
+  }, [revokeLocalMask, revokeLocalPatch, revokeLocalProxy, revokeLocalRaster]);
 
-  const handleDownloadLocalModel = async (): Promise<Uint8Array | null> => {
+  const handleDownloadLocalModel = async (
+    spec: LocalModelSpec = activeLocalModel,
+  ): Promise<Uint8Array | null> => {
     setErrorText(null);
     setNotice(null);
     setModelDownloading(true);
     setModelDownloadPercent(0);
     try {
-      const bytes = await downloadAndCacheModel(LOCAL_BIREFNET_LITE_MODEL, {
+      const bytes = await downloadAndCacheModel(spec, {
         onProgress: (p) => setModelDownloadPercent(p.percent),
       });
       await refreshModelCacheInfo();
@@ -494,17 +550,47 @@ export function App() {
     }
   };
 
-  const handleClearModelCache = async () => {
+  const handleClearModelCache = async (spec: LocalModelSpec = activeLocalModel) => {
     setClearingCache(true);
     setErrorText(null);
     try {
-      await clearModelCache(LOCAL_BIREFNET_LITE_MODEL);
-      runnerRef.current?.dispose();
-      setLocalSessionWarmed(false);
+      await clearModelCache(spec);
+      if (warmedModelId === spec.id) {
+        runnerRef.current?.dispose();
+        setWarmedModelId(null);
+      }
       await refreshModelCacheInfo();
       setNotice(messages.webgpu.cacheCleared);
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const handleLocalPatchDownload = async () => {
+    if (!localPatchBlob || !activeResult) return;
+    setLocalExportBusy(true);
+    setErrorText(null);
+    try {
+      let sourceBlob: Blob | null = localFile;
+      if (!sourceBlob && asset && !isLocalAsset(asset)) {
+        const res = await fetch(getAssetUrl(asset.assetId), { credentials: "include" });
+        if (res.ok) sourceBlob = await res.blob();
+      }
+      if (!sourceBlob) {
+        setErrorText(messages.errors["errors.upload.missingFile"]);
+        return;
+      }
+      const cleaned = await composeLocalPatchPng(
+        sourceBlob,
+        localPatchBlob,
+        activeResult.offset.x,
+        activeResult.offset.y,
+      );
+      triggerBlobDownload(cleaned, "gdet-cleaned.png");
+    } catch {
+      setErrorText(messages.errors.generic);
+    } finally {
+      setLocalExportBusy(false);
     }
   };
 
@@ -604,7 +690,7 @@ export function App() {
     setRefineMode(false);
     setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
 
-    if (operation === "upscale" && upscaleMode === "local_fallback") {
+    const runNonAiUpscale = async (noticeMessage?: string) => {
       revokeLocalRaster();
       const localJobId = `local-upscale-${crypto.randomUUID()}`;
       setJob({
@@ -661,6 +747,10 @@ export function App() {
         };
         setActiveResult(localResult);
         saveActiveResult(null);
+        if (noticeMessage) {
+          setNotice(noticeMessage);
+          setErrorText(null);
+        }
         setJob({
           jobId: localJobId,
           status: "completed",
@@ -680,6 +770,232 @@ export function App() {
           setErrorText(messages.errors.generic);
         }
       }
+    };
+
+    if (operation === "upscale" && upscaleMode === "local_fallback") {
+      await runNonAiUpscale();
+      return;
+    }
+
+    if (operation === "upscale" && effectiveExecutionMode === "local_webgpu") {
+      revokeLocalRaster();
+      const spec = LOCAL_REALESRGAN_X4_MODEL;
+      const localJobId = `local-esrgan-${crypto.randomUUID()}`;
+      setJob({
+        jobId: localJobId,
+        status: "started",
+        stage: modelCacheByOp.upscale.cached
+          ? "local_preprocess"
+          : messages.webgpu.stageDownloading,
+        percent: 5,
+        ledgerState: "committed",
+        result: null,
+        errorKey: null,
+        reconnecting: false,
+        resumed: false,
+      });
+
+      const modelBytes = await handleDownloadLocalModel(spec);
+      if (!modelBytes) {
+        setWebgpuDegradedByOp((prev) => ({ ...prev, upscale: true }));
+        setUpscaleMode("local_fallback");
+        await runNonAiUpscale(messages.webgpu.upscaleFallbackToNonAiNotice);
+        return;
+      }
+
+      if (!runnerRef.current) {
+        runnerRef.current = new LocalWebGpuRunner();
+      }
+      try {
+        let sourceBlob: Blob | null = localFile;
+        if (!sourceBlob && !isLocalAsset(asset)) {
+          const res = await fetch(getAssetUrl(asset.assetId), { credentials: "include" });
+          if (res.ok) sourceBlob = await res.blob();
+        }
+        if (!sourceBlob) {
+          setJob(null);
+          setErrorText(messages.errors["errors.upload.missingFile"]);
+          return;
+        }
+        const output = await runnerRef.current.runUpscale(sourceBlob, spec, modelBytes, scaleFactor, {
+          maxMegapixels: maxUpscaleMp,
+          onStage: (stage, percent) => {
+            setJob((prev) => (prev ? { ...prev, status: "progress", stage, percent } : prev));
+          },
+        });
+        setWarmedModelId(spec.id);
+        localRasterUrlRef.current = output.url;
+        localRasterProxyUrlRef.current =
+          output.proxyUrl === output.url ? null : output.proxyUrl;
+        setLocalRasterBlob(output.blob);
+        setLocalRasterUrl(output.url);
+        setLocalRasterProxyUrl(output.proxyUrl);
+
+        const localResult: JobResult = {
+          layerType: "raster",
+          assetId: "local:raster",
+          offset: { x: 0, y: 0 },
+          boundingBox: { width: output.width, height: output.height },
+          provenance: {
+            model: spec.id,
+            modelVersion: spec.version,
+            executionMode: "local_webgpu",
+          },
+        };
+        setActiveResult(localResult);
+        saveActiveResult(null);
+        setJob({
+          jobId: localJobId,
+          status: "completed",
+          stage: messages.webgpu.upscaleStageDone,
+          percent: 100,
+          ledgerState: "committed",
+          result: localResult,
+          errorKey: null,
+          reconnecting: false,
+          resumed: false,
+        });
+      } catch (err) {
+        logWebGpuDevDiagnostic(err);
+        runnerRef.current?.dispose();
+        setWarmedModelId(null);
+        setWebgpuDegradedByOp((prev) => ({ ...prev, upscale: true }));
+        setUpscaleMode("local_fallback");
+        await runNonAiUpscale(messages.webgpu.upscaleFallbackToNonAiNotice);
+      }
+      return;
+    }
+
+    if (operation === "inpaint" && effectiveExecutionMode === "local_webgpu") {
+      revokeLocalPatch();
+      const exported = await stageRef.current?.exportMask();
+      if (!exported) {
+        setErrorText(messages.errors["errors.job.emptyInpaintMask"]);
+        return;
+      }
+      const spec = LOCAL_LAMA_INPAINT_MODEL;
+      const localJobId = `local-inpaint-${crypto.randomUUID()}`;
+      setJob({
+        jobId: localJobId,
+        status: "started",
+        stage: modelCacheByOp.inpaint.cached
+          ? "local_preprocess"
+          : messages.webgpu.stageDownloading,
+        percent: 5,
+        ledgerState: "committed",
+        result: null,
+        errorKey: null,
+        reconnecting: false,
+        resumed: false,
+      });
+
+      const modelBytes = await handleDownloadLocalModel(spec);
+      if (!modelBytes) {
+        setWebgpuDegradedByOp((prev) => ({ ...prev, inpaint: true }));
+        setExecutionPref("server");
+        if (isFreeTierPaused) {
+          setJob(null);
+          setErrorText(messages.webgpu.fallbackBlockedByPause);
+          return;
+        }
+        setNotice(messages.webgpu.inpaintFallbackNotice);
+        try {
+          await runServerJob();
+        } catch (serverErr) {
+          setJob(null);
+          if (serverErr instanceof ApiError && serverErr.code === "CLOUD_WORKER_OFFLINE") {
+            setCloudWorkerOfflineDetected(true);
+          }
+          setErrorText(
+            serverErr instanceof ApiError
+              ? errorMessageForOperation(serverErr.messageKey, operation)
+              : messages.errors.network,
+          );
+        }
+        return;
+      }
+
+      if (!runnerRef.current) {
+        runnerRef.current = new LocalWebGpuRunner();
+      }
+      try {
+        let sourceBlob: Blob | null = localFile;
+        if (!sourceBlob && !isLocalAsset(asset)) {
+          const res = await fetch(getAssetUrl(asset.assetId), { credentials: "include" });
+          if (res.ok) sourceBlob = await res.blob();
+        }
+        if (!sourceBlob) {
+          setJob(null);
+          setErrorText(messages.errors["errors.upload.missingFile"]);
+          return;
+        }
+        const output = await runnerRef.current.runInpaint(
+          sourceBlob,
+          exported.blob,
+          exported.roi,
+          spec,
+          modelBytes,
+          (stage, percent) => {
+            setJob((prev) => (prev ? { ...prev, status: "progress", stage, percent } : prev));
+          },
+        );
+        setWarmedModelId(spec.id);
+        localPatchUrlRef.current = output.patchUrl;
+        setLocalPatchBlob(output.patchBlob);
+        setLocalPatchUrl(output.patchUrl);
+
+        const localResult: JobResult = {
+          layerType: "patch",
+          assetId: "local:patch",
+          offset: { x: output.offsetX, y: output.offsetY },
+          boundingBox: { width: output.width, height: output.height },
+          provenance: {
+            model: spec.id,
+            modelVersion: spec.version,
+            executionMode: "local_webgpu",
+          },
+        };
+        setActiveResult(localResult);
+        saveActiveResult(null);
+        setJob({
+          jobId: localJobId,
+          status: "completed",
+          stage: messages.webgpu.inpaintStageDone,
+          percent: 100,
+          ledgerState: "committed",
+          result: localResult,
+          errorKey: null,
+          reconnecting: false,
+          resumed: false,
+        });
+      } catch (err) {
+        logWebGpuDevDiagnostic(err);
+        runnerRef.current?.dispose();
+        setWarmedModelId(null);
+        setWebgpuDegradedByOp((prev) => ({ ...prev, inpaint: true }));
+        setExecutionPref("server");
+        if (isFreeTierPaused) {
+          setJob(null);
+          setErrorText(messages.webgpu.fallbackBlockedByPause);
+          return;
+        }
+        setNotice(messages.webgpu.inpaintFallbackNotice);
+        try {
+          await runServerJob();
+        } catch (serverErr) {
+          setJob(null);
+          if (serverErr instanceof ApiError && serverErr.code === "CLOUD_WORKER_OFFLINE") {
+            setCloudWorkerOfflineDetected(true);
+          }
+          setErrorText(
+            serverErr instanceof ApiError
+              ? errorMessageForOperation(serverErr.messageKey, operation)
+              : err instanceof LocalInferenceError
+                ? messages.errors["errors.webgpu.inferenceFailed"]
+                : messages.errors.network,
+          );
+        }
+      }
       return;
     }
 
@@ -689,7 +1005,9 @@ export function App() {
       setJob({
         jobId: localJobId,
         status: "started",
-        stage: modelCacheInfo.cached ? "local_preprocess" : messages.webgpu.stageDownloading,
+        stage: modelCacheByOp.remove_bg.cached
+          ? "local_preprocess"
+          : messages.webgpu.stageDownloading,
         percent: 5,
         ledgerState: "committed",
         result: null,
@@ -698,7 +1016,7 @@ export function App() {
         resumed: false,
       });
 
-      const modelBytes = await handleDownloadLocalModel();
+      const modelBytes = await handleDownloadLocalModel(LOCAL_BIREFNET_LITE_MODEL);
       if (!modelBytes) {
         setJob(null);
         return;
@@ -718,7 +1036,7 @@ export function App() {
             );
           },
         );
-        setLocalSessionWarmed(true);
+        setWarmedModelId(LOCAL_BIREFNET_LITE_MODEL.id);
         localMaskUrlRef.current = output.maskUrl;
         setLocalMaskBlob(output.maskBlob);
         setLocalMaskUrl(output.maskUrl);
@@ -752,8 +1070,8 @@ export function App() {
         logWebGpuDevDiagnostic(err);
         // Fallback direto para Nuvem · GPU (sem cair para WASM CPU lento).
         runnerRef.current?.dispose();
-        setLocalSessionWarmed(false);
-        setWebgpuDegraded(true);
+        setWarmedModelId(null);
+        setWebgpuDegradedByOp((prev) => ({ ...prev, remove_bg: true }));
         setExecutionPref("server");
 
         if (isFreeTierPaused) {
@@ -842,11 +1160,13 @@ export function App() {
       ? localMaskUrl
       : activeResult.assetId === "local:raster"
         ? localRasterProxyUrl ?? localRasterUrl
-        : activeResult.layerType === "mask" || activeResult.layerType === "patch"
-          ? getAssetUrl(activeResult.assetId)
-          : activeResult.layerType === "raster"
-            ? getAssetProxyUrl(activeResult.assetId, 1600)
-            : null
+        : activeResult.assetId === "local:patch"
+          ? localPatchUrl
+          : activeResult.layerType === "mask" || activeResult.layerType === "patch"
+            ? getAssetUrl(activeResult.assetId)
+            : activeResult.layerType === "raster"
+              ? getAssetProxyUrl(activeResult.assetId, 1600)
+              : null
     : null;
   const stageResultKind =
     activeResult &&
@@ -1079,7 +1399,7 @@ export function App() {
               })}
             </div>
 
-            {operation === "remove_bg" && canUseLocalWebGpu && (
+            {(operation === "remove_bg" || operation === "inpaint") && canUseLocalWebGpu && (
               <div
                 className="mt-3 flex flex-col gap-2 rounded border p-2.5 text-[11px]"
                 style={{
@@ -1087,9 +1407,14 @@ export function App() {
                   backgroundColor: "var(--bg-elevated)",
                 }}
               >
-                <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--text-secondary)" }}>
-                  {messages.webgpu.sectionTitle}
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--text-secondary)" }}>
+                    {messages.webgpu.sectionTitle}
+                  </span>
+                  <span className="font-mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                    {activeLocalModel.displayName} ({activeLocalModel.license})
+                  </span>
+                </div>
                 <div
                   className="grid grid-cols-2 overflow-hidden rounded border"
                   style={{ borderColor: "var(--border-strong)" }}
@@ -1100,7 +1425,10 @@ export function App() {
                       <button
                         key={mode}
                         type="button"
-                        onClick={() => setExecutionPref(mode)}
+                        onClick={() => {
+                          setExecutionPref(mode);
+                          setErrorText(null);
+                        }}
                         className="px-2 py-1.5 text-[11px] font-medium"
                         style={{
                           backgroundColor: active ? "var(--accent-bg)" : "var(--bg-surface)",
@@ -1136,15 +1464,15 @@ export function App() {
                           />
                         </div>
                       </>
-                    ) : modelCacheInfo.cached ? (
+                    ) : activeModelCacheInfo.cached ? (
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono" style={{ color: "var(--status-ok)" }}>
-                          {messages.webgpu.cacheReady} ({formatBytesMb(modelCacheInfo.sizeBytes)})
+                          {messages.webgpu.cacheReady} ({formatBytesMb(activeModelCacheInfo.sizeBytes)})
                         </span>
                         <button
                           type="button"
                           disabled={clearingCache}
-                          onClick={() => void handleClearModelCache()}
+                          onClick={() => void handleClearModelCache(activeLocalModel)}
                           className="rounded border px-2 py-0.5 text-[10px] disabled:opacity-50"
                           style={{
                             borderColor: "var(--border-strong)",
@@ -1160,12 +1488,12 @@ export function App() {
                       <>
                         <p style={{ color: "var(--text-secondary)" }}>
                           {messages.webgpu.cacheNotDownloaded} (~
-                          {formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)}).{" "}
+                          {formatBytesMb(activeLocalModel.sizeBytes)}).{" "}
                           {messages.webgpu.optInHint}
                         </p>
                         <button
                           type="button"
-                          onClick={() => void handleDownloadLocalModel()}
+                          onClick={() => void handleDownloadLocalModel(activeLocalModel)}
                           className="rounded border px-2.5 py-1 text-[11px] font-medium"
                           style={{
                             borderColor: "var(--border-strong)",
@@ -1174,11 +1502,11 @@ export function App() {
                           }}
                         >
                           {messages.webgpu.downloadButton} (
-                          {formatBytesMb(LOCAL_BIREFNET_LITE_MODEL.sizeBytes)})
+                          {formatBytesMb(activeLocalModel.sizeBytes)})
                         </button>
                       </>
                     )}
-                    {!localSessionWarmed && (
+                    {warmedModelId !== activeLocalModel.id && (
                       <p style={{ color: "var(--text-secondary)" }}>
                         {messages.webgpu.coldStartHint}
                       </p>
@@ -1197,18 +1525,35 @@ export function App() {
                     backgroundColor: "var(--bg-elevated)",
                   }}
                 >
-                  <span
-                    className="font-semibold uppercase tracking-wider"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    {messages.upscaleLocal.modeSectionTitle}
-                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {messages.upscaleLocal.modeSectionTitle}
+                    </span>
+                    {upscaleMode === "local_webgpu" && (
+                      <span className="font-mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                        {LOCAL_REALESRGAN_X4_MODEL.displayName} ({LOCAL_REALESRGAN_X4_MODEL.license})
+                      </span>
+                    )}
+                  </div>
                   <div
-                    className="grid grid-cols-1 gap-1 overflow-hidden rounded border sm:grid-cols-2"
+                    className={`grid overflow-hidden rounded border ${canUseLocalWebGpu ? "grid-cols-3" : "grid-cols-2"}`}
                     style={{ borderColor: "var(--border-strong)" }}
                   >
-                    {(["server", "local_fallback"] as const).map((mode) => {
+                    {(
+                      canUseLocalWebGpu
+                        ? (["server", "local_webgpu", "local_fallback"] as const)
+                        : (["server", "local_fallback"] as const)
+                    ).map((mode) => {
                       const active = upscaleMode === mode;
+                      const label =
+                        mode === "local_webgpu"
+                          ? messages.upscaleLocal.webgpuMode
+                          : mode === "local_fallback"
+                            ? messages.upscaleLocal.localMode
+                            : messages.upscaleLocal.cloudMode;
                       return (
                         <button
                           key={mode}
@@ -1223,13 +1568,82 @@ export function App() {
                             color: active ? "var(--accent-fg)" : "var(--text-primary)",
                           }}
                         >
-                          {mode === "local_fallback"
-                            ? messages.upscaleLocal.localMode
-                            : messages.upscaleLocal.cloudMode}
+                          {label}
                         </button>
                       );
                     })}
                   </div>
+                  {upscaleMode === "local_webgpu" && (
+                    <div className="flex flex-col gap-1.5">
+                      {modelDownloading ? (
+                        <>
+                          <div className="flex justify-between font-mono">
+                            <span>{messages.webgpu.cacheDownloading}</span>
+                            <span>{modelDownloadPercent}%</span>
+                          </div>
+                          <div
+                            className="h-1.5 w-full overflow-hidden rounded"
+                            style={{ backgroundColor: "var(--bg-surface)" }}
+                          >
+                            <div
+                              className="h-full transition-all"
+                              style={{
+                                width: `${modelDownloadPercent}%`,
+                                backgroundColor: "var(--text-primary)",
+                              }}
+                            />
+                          </div>
+                        </>
+                      ) : modelCacheByOp.upscale.cached ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono" style={{ color: "var(--status-ok)" }}>
+                            {messages.webgpu.cacheReady} (
+                            {formatBytesMb(modelCacheByOp.upscale.sizeBytes)})
+                          </span>
+                          <button
+                            type="button"
+                            disabled={clearingCache}
+                            onClick={() => void handleClearModelCache(LOCAL_REALESRGAN_X4_MODEL)}
+                            className="rounded border px-2 py-0.5 text-[10px] disabled:opacity-50"
+                            style={{
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {clearingCache
+                              ? messages.webgpu.clearingCache
+                              : messages.webgpu.clearCacheButton}
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <p style={{ color: "var(--text-secondary)" }}>
+                            {messages.webgpu.cacheNotDownloaded} (~
+                            {formatBytesMb(LOCAL_REALESRGAN_X4_MODEL.sizeBytes)}).{" "}
+                            {messages.webgpu.optInHint}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadLocalModel(LOCAL_REALESRGAN_X4_MODEL)}
+                            className="rounded border px-2.5 py-1 text-[11px] font-medium"
+                            style={{
+                              borderColor: "var(--border-strong)",
+                              backgroundColor: "var(--bg-surface)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {messages.webgpu.downloadButton} (
+                            {formatBytesMb(LOCAL_REALESRGAN_X4_MODEL.sizeBytes)})
+                          </button>
+                        </>
+                      )}
+                      {warmedModelId !== LOCAL_REALESRGAN_X4_MODEL.id && (
+                        <p style={{ color: "var(--text-secondary)" }}>
+                          {messages.webgpu.coldStartHint}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   {upscaleMode === "local_fallback" ? (
                     <>
                       <p style={{ color: "var(--text-secondary)" }}>
@@ -1245,6 +1659,7 @@ export function App() {
                       </label>
                     </>
                   ) : (
+                    upscaleMode === "server" &&
                     cloudWorkerOfflineDetected && (
                       <button
                         type="button"
@@ -1431,37 +1846,54 @@ export function App() {
                     </p>
                     {asset && job.result.layerType === "patch" && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
-                        <a
-                          href={getPatchCompositeExportUrl(
-                            asset.assetId,
-                            job.result.assetId,
-                            job.result.offset.x,
-                            job.result.offset.y,
-                          )}
-                          download="gdet-cleaned.png"
-                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
-                          style={{
-                            backgroundColor: "var(--accent-bg)",
-                            color: "var(--accent-fg)",
-                          }}
-                        >
-                          {messages.job.downloadCleaned}
-                        </a>
+                        {job.result.assetId === "local:patch" && localPatchBlob ? (
+                          <button
+                            type="button"
+                            disabled={localExportBusy}
+                            onClick={() => void handleLocalPatchDownload()}
+                            className="rounded px-2.5 py-1.5 text-center text-xs font-semibold disabled:opacity-50"
+                            style={{
+                              backgroundColor: "var(--accent-bg)",
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {messages.job.downloadCleaned}
+                          </button>
+                        ) : (
+                          <a
+                            href={getPatchCompositeExportUrl(
+                              asset.assetId,
+                              job.result.assetId,
+                              job.result.offset.x,
+                              job.result.offset.y,
+                            )}
+                            download="gdet-cleaned.png"
+                            className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                            style={{
+                              backgroundColor: "var(--accent-bg)",
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {messages.job.downloadCleaned}
+                          </a>
+                        )}
                       </div>
                     )}
                     {asset && job.result.layerType === "raster" && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
                         {job.result.assetId === "local:raster" && localRasterBlob ? (
                           <>
-                            <span
-                              className="w-fit rounded border px-1.5 py-0.5 font-mono text-[10px]"
-                              style={{
-                                borderColor: "var(--status-warn)",
-                                color: "var(--status-warn)",
-                              }}
-                            >
-                              {messages.upscaleLocal.localBadge}
-                            </span>
+                            {job.result.provenance.model === LOCAL_UPSCALE_MODEL_ID && (
+                              <span
+                                className="w-fit rounded border px-1.5 py-0.5 font-mono text-[10px]"
+                                style={{
+                                  borderColor: "var(--status-warn)",
+                                  color: "var(--status-warn)",
+                                }}
+                              >
+                                {messages.upscaleLocal.localBadge}
+                              </span>
+                            )}
                             <button
                               type="button"
                               onClick={() =>

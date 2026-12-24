@@ -77,6 +77,7 @@ export const ptBR = {
     sectionTitle: "Modo de execução",
     localMode: "Local · WebGPU",
     cloudMode: "Nuvem · GPU",
+    modelLabel: "Modelo local",
     privacyLocalBadge: "Imagem processada localmente — nenhum upload enviado.",
     cacheNotDownloaded: "Modelo local não baixado",
     cacheReady: "Modelo pronto no cache local",
@@ -86,15 +87,21 @@ export const ptBR = {
     clearingCache: "Limpando...",
     cacheCleared: "Cache do modelo local removido.",
     optInHint:
-      "Download único com verificação SHA-256 salvo em OPFS (licença MIT). Nenhum peso é baixado sem sua confirmação.",
+      "Download único com verificação SHA-256 salvo em OPFS. Nenhum peso é baixado sem sua confirmação.",
     coldStartHint:
-      "Na primeira execução local desta sessão, a compilação inicial dos shaders na GPU pode levar cerca de 1–2 min.",
+      "Na primeira execução local deste modelo na sessão, a compilação inicial dos shaders na GPU pode levar cerca de 1–2 min.",
     fallbackNotice:
       "WebGPU indisponível nesta execução — alternando automaticamente para Nuvem · GPU.",
+    upscaleFallbackToNonAiNotice:
+      "Real-ESRGAN local indisponível ou falhou nesta execução — usando Fallback local · Sem IA (interpolação + Unsharp Mask).",
+    inpaintFallbackNotice:
+      "LaMa WebGPU indisponível ou falhou nesta execução — alternando automaticamente para Nuvem · GPU.",
     fallbackBlockedByPause:
       "WebGPU falhou e a fila gratuita na nuvem está temporariamente pausada.",
     stageDownloading: "downloading_model",
     stageLocalDone: "local_completed",
+    upscaleStageDone: "local_webgpu_upscale_completed",
+    inpaintStageDone: "local_webgpu_inpaint_completed",
   },
   upload: {
     sectionTitle: "Imagem fonte",
@@ -125,10 +132,11 @@ export const ptBR = {
   },
   upscaleLocal: {
     modeSectionTitle: "Modo de execução",
-    cloudMode: "Nuvem · GPU (Real-ESRGAN)",
-    localMode: "Local · Sem IA (Rápido)",
+    cloudMode: "Nuvem · GPU",
+    webgpuMode: "Local · WebGPU",
+    localMode: "Local · Sem IA",
     localHint:
-      "Fallback local em tiles (interpolação de alta qualidade, sem IA). Super-resolução Real-ESRGAN requer Nuvem · GPU.",
+      "Fallback local em tiles (interpolação de alta qualidade, sem IA). Use Local · WebGPU (Real-ESRGAN) ou Nuvem · GPU para super-resolução neural.",
     sharpenLabel: "Nitidez sutil (Unsharp Mask)",
     localBadge: "Fallback local · Sem IA",
     switchToLocalButton: "Usar Upscale Local (Sem IA)",
@@ -236,9 +244,9 @@ export const ptBR = {
     "errors.job.cloudWorkerOffline.remove_bg":
       "Worker Nuvem · GPU offline neste ambiente. Alterne para Local · WebGPU (BiRefNet) para remover o fundo localmente.",
     "errors.job.cloudWorkerOffline.upscale":
-      "Worker Nuvem · GPU (Real-ESRGAN) offline neste ambiente. Use o modo Local · Sem IA (Rápido) para ampliar a imagem no navegador.",
+      "Worker Nuvem · GPU (Real-ESRGAN) offline neste ambiente. Use Local · WebGPU (Real-ESRGAN) ou o fallback Local · Sem IA no navegador.",
     "errors.job.cloudWorkerOffline.inpaint":
-      "Worker Nuvem · GPU (LaMa) offline neste ambiente. A remoção de objetos (inpainting) requer o worker de nuvem ativo.",
+      "Worker Nuvem · GPU (LaMa) offline neste ambiente. Alterne para Local · WebGPU (LaMa) para limpar objetos localmente.",
     "errors.upscale.browserLimitExceeded":
       "A imagem ampliada excede o limite seguro de memória do navegador (máx. 8192 px / 32 MP).",
     "errors.asset.notFound": "Asset não encontrado ou expirado.",

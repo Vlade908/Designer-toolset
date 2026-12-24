@@ -79,9 +79,10 @@ describe("contextual cloudWorkerOffline error messages", () => {
 
     expect(removeBgMsg).toContain("BiRefNet");
     expect(upscaleMsg).toContain("Real-ESRGAN");
-    expect(upscaleMsg).toContain("Local · Sem IA");
+    expect(upscaleMsg).toContain("Local · WebGPU");
     expect(upscaleMsg).not.toContain("remoção de fundo");
     expect(inpaintMsg).toContain("LaMa");
+    expect(inpaintMsg).toContain("Local · WebGPU");
     expect(inpaintMsg).not.toContain("remoção de fundo");
   });
 });

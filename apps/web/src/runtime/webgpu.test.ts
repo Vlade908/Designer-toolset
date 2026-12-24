@@ -29,7 +29,11 @@ import {
   verifyModelSha256,
 } from "./modelCache";
 import {
+  getLocalModelForOperation,
   LOCAL_BIREFNET_LITE_MODEL,
+  LOCAL_LAMA_INPAINT_MODEL,
+  LOCAL_MODEL_CATALOG,
+  LOCAL_REALESRGAN_X4_MODEL,
   type LocalModelSpec,
   resolveOrtWasmPaths,
 } from "./modelCatalog";
@@ -191,7 +195,7 @@ describe("WebGPU capability detection and fallback routing", () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("resolves execution mode strictly keeping upscale/inpaint on server", () => {
+  it("resolves execution mode for remove_bg, upscale and inpaint with safe server fallback", () => {
     expect(
       resolveExecutionMode({
         operation: "remove_bg",
@@ -210,7 +214,7 @@ describe("WebGPU capability detection and fallback routing", () => {
         webgpuDegraded: false,
         entitlementAllowed: true,
       }),
-    ).toBe("server");
+    ).toBe("local_webgpu");
 
     expect(
       resolveExecutionMode({
@@ -220,11 +224,11 @@ describe("WebGPU capability detection and fallback routing", () => {
         webgpuDegraded: false,
         entitlementAllowed: true,
       }),
-    ).toBe("server");
+    ).toBe("local_webgpu");
 
     expect(
       resolveExecutionMode({
-        operation: "remove_bg",
+        operation: "upscale",
         preference: "local_webgpu",
         webgpuSupported: true,
         webgpuDegraded: true,
@@ -234,7 +238,7 @@ describe("WebGPU capability detection and fallback routing", () => {
 
     expect(
       resolveExecutionMode({
-        operation: "remove_bg",
+        operation: "inpaint",
         preference: "local_webgpu",
         webgpuSupported: true,
         webgpuDegraded: false,
@@ -332,6 +336,23 @@ describe("Local inference pure tensor math and catalog", () => {
     expect(ptBR.webgpu.coldStartHint.length).toBeGreaterThan(0);
     expect(ptBR.webgpu.fallbackNotice.length).toBeGreaterThan(0);
     expect(ptBR.errors["errors.webgpu.integrityMismatch"].length).toBeGreaterThan(0);
+
+    // Catálogo completo com licenças permissivas, R2 keys distintas e SHA-256 de 64 hex chars.
+    expect(getLocalModelForOperation("remove_bg")).toBe(LOCAL_BIREFNET_LITE_MODEL);
+    expect(getLocalModelForOperation("upscale")).toBe(LOCAL_REALESRGAN_X4_MODEL);
+    expect(getLocalModelForOperation("inpaint")).toBe(LOCAL_LAMA_INPAINT_MODEL);
+    expect(LOCAL_REALESRGAN_X4_MODEL.license).toBe("BSD-3-Clause");
+    expect(LOCAL_LAMA_INPAINT_MODEL.license).toBe("Apache-2.0");
+
+    const specs = Object.values(LOCAL_MODEL_CATALOG);
+    const cacheKeys = new Set(specs.map((s) => s.cacheKey));
+    const r2Keys = new Set(specs.map((s) => s.r2Key));
+    expect(cacheKeys.size).toBe(3);
+    expect(r2Keys.size).toBe(3);
+    for (const s of specs) {
+      expect(s.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(s.r2Key.startsWith("models/")).toBe(true);
+    }
   });
 
   it("exposes structured stage, name and message in DEV diagnostics", () => {

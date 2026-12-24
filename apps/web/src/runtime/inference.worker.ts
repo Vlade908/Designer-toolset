@@ -2,13 +2,17 @@
 
 import { decodeOutputToAlphaRgba, float32ToFloat16Bits } from "./maskPostprocess";
 import { resolveOrtWasmPaths } from "./modelCatalog";
+import { decodeNchwRgbFloat, normalizeRgb01ToNchwFloat32 } from "./webgpuTiling";
 
 type OrtModule = typeof import("onnxruntime-web/webgpu");
 type OrtSession = import("onnxruntime-web/webgpu").InferenceSession;
+type GraphOptLevel = "disabled" | "basic";
 
-interface RunWorkerRequest {
+interface RunRemoveBgWorkerRequest {
   type: "run";
   requestId: number;
+  modelId: string;
+  graphOptimizationLevel?: GraphOptLevel;
   modelBytes?: ArrayBuffer;
   rgbaBuffer: ArrayBuffer;
   size: number;
@@ -16,16 +20,60 @@ interface RunWorkerRequest {
   std: readonly [number, number, number];
 }
 
+interface RunUpscaleTileWorkerRequest {
+  type: "run_upscale_tile";
+  requestId: number;
+  modelId: string;
+  graphOptimizationLevel?: GraphOptLevel;
+  modelBytes?: ArrayBuffer;
+  rgbaBuffer: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
+interface RunInpaintWorkerRequest {
+  type: "run_inpaint";
+  requestId: number;
+  modelId: string;
+  graphOptimizationLevel?: GraphOptLevel;
+  modelBytes?: ArrayBuffer;
+  rgbaBuffer: ArrayBuffer;
+  maskBinaryBuffer: ArrayBuffer;
+  size: number;
+}
+
 interface ResetWorkerRequest {
   type: "reset";
 }
 
-type WorkerRequest = RunWorkerRequest | ResetWorkerRequest;
+type WorkerRequest =
+  | RunRemoveBgWorkerRequest
+  | RunUpscaleTileWorkerRequest
+  | RunInpaintWorkerRequest
+  | ResetWorkerRequest;
 
-interface RunWorkerSuccess {
+interface RunRemoveBgSuccess {
   ok: true;
+  kind: "remove_bg";
   requestId: number;
   alphaRgbaBuffer: ArrayBuffer;
+  size: number;
+}
+
+interface RunUpscaleTileSuccess {
+  ok: true;
+  kind: "upscale_tile";
+  requestId: number;
+  outRgbBuffer: ArrayBuffer;
+  outWidth: number;
+  outHeight: number;
+}
+
+interface RunInpaintSuccess {
+  ok: true;
+  kind: "inpaint";
+  requestId: number;
+  rgbaBuffer: ArrayBuffer;
   size: number;
 }
 
@@ -51,6 +99,7 @@ interface DeviceLostWorkerNotice {
 
 let ortModule: OrtModule | null = null;
 let session: OrtSession | null = null;
+let activeModelId: string | null = null;
 let cachedModelByteLength = 0;
 let deviceLostHooked = false;
 
@@ -111,7 +160,31 @@ function classifyError(err: unknown): RunWorkerFailure["errorCode"] {
   return "WEBGPU_INFERENCE_FAILED";
 }
 
-async function ensureSession(modelBytes?: ArrayBuffer): Promise<{ ort: OrtModule; active: OrtSession }> {
+function createTensorFromFloat32(
+  ort: OrtModule,
+  data: Float32Array,
+  dims: number[],
+  inputType: string,
+): import("onnxruntime-web/webgpu").Tensor {
+  if (inputType === "float16") {
+    const f16 = new Uint16Array(data.length);
+    for (let i = 0; i < data.length; i += 1) {
+      f16[i] = float32ToFloat16Bits(data[i] ?? 0);
+    }
+    return new ort.Tensor("float16", f16 as unknown as Float32Array, dims);
+  }
+  return new ort.Tensor("float32", data, dims);
+}
+
+/**
+ * Gerenciamento estrito LRU-1 de sessões WebGPU:
+ * ao trocar de modelo/operação, libera explicitamente a sessão anterior antes de criar a nova.
+ */
+async function ensureSession(
+  modelId: string,
+  modelBytes?: ArrayBuffer,
+  graphOptimizationLevel: GraphOptLevel = "disabled",
+): Promise<{ ort: OrtModule; active: OrtSession }> {
   if (!ortModule) {
     // Import dinâmico mantém onnxruntime-web 100% fora do bundle principal (lazy chunk).
     ortModule = await import("onnxruntime-web/webgpu");
@@ -122,31 +195,44 @@ async function ensureSession(modelBytes?: ArrayBuffer): Promise<{ ort: OrtModule
     }
   }
 
-  if (!session || (modelBytes && modelBytes.byteLength !== cachedModelByteLength)) {
+  const needsReload =
+    !session ||
+    activeModelId !== modelId ||
+    (modelBytes && modelBytes.byteLength !== cachedModelByteLength);
+
+  if (needsReload) {
     if (!modelBytes) {
-      throw new Error("modelBytes ausente para inicialização da sessão WebGPU");
+      throw new Error(`modelBytes ausente para inicialização da sessão WebGPU (${modelId})`);
     }
     if (session) {
-      await session.release();
+      try {
+        await session.release();
+      } catch {
+        // sessão já descartada
+      }
       session = null;
+      activeModelId = null;
+      cachedModelByteLength = 0;
     }
-    // WebGPU apenas — em falha, o frontend faz fallback direto para Nuvem · GPU (sem WASM lento).
-    // Grafo `wonfy/BiRefNet_lite-ONNX-webgpu` já é pré-folded (<= 7 storage buffers/shader);
-    // `graphOptimizationLevel: "disabled"` evita overhead e re-folding no cold start.
     const tCreateStart = performance.now();
     session = await ortModule.InferenceSession.create(new Uint8Array(modelBytes), {
       executionProviders: [{ name: "webgpu", preferredLayout: "NCHW" }],
-      graphOptimizationLevel: "disabled",
+      graphOptimizationLevel,
     });
     const createSessionMs = Math.round(performance.now() - tCreateStart);
     if (import.meta.env.DEV) {
-      console.info("[gdet:webgpu][worker] timing", { stage: "createSession", createSessionMs });
+      console.info("[gdet:webgpu][worker] timing", {
+        stage: "createSession",
+        modelId,
+        createSessionMs,
+      });
     }
+    activeModelId = modelId;
     cachedModelByteLength = modelBytes.byteLength;
     hookWebGpuDeviceLost(ortModule);
   }
 
-  return { ort: ortModule, active: session };
+  return { ort: ortModule, active: session! };
 }
 
 function buildInputFloat32(
@@ -169,6 +255,11 @@ function buildInputFloat32(
   return out;
 }
 
+function inputTypeAt(active: OrtSession, index: number): string {
+  const meta = active.inputMetadata[index];
+  return meta && "type" in meta && typeof meta.type === "string" ? meta.type : "float32";
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   if (msg.type === "reset") {
@@ -179,6 +270,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         // sessão já descartada
       }
       session = null;
+      activeModelId = null;
       cachedModelByteLength = 0;
     }
     return;
@@ -186,67 +278,200 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   let stage: FailureStage = "createSession";
   try {
-    const { ort, active } = await ensureSession(msg.modelBytes);
+    const { ort, active } = await ensureSession(
+      msg.modelId,
+      msg.modelBytes,
+      msg.graphOptimizationLevel ?? "disabled",
+    );
     stage = "run";
-    const inputName = active.inputNames[0];
-    const outputName = active.outputNames[0];
-    if (!inputName || !outputName) {
-      throw new Error("assinatura de entrada/saída ONNX inválida");
+
+    if (msg.type === "run") {
+      const inputName = active.inputNames[0];
+      const outputName = active.outputNames[0];
+      if (!inputName || !outputName) {
+        throw new Error("assinatura de entrada/saída ONNX inválida");
+      }
+
+      const nchwF32 = buildInputFloat32(
+        new Uint8ClampedArray(msg.rgbaBuffer),
+        msg.size,
+        msg.mean,
+        msg.std,
+      );
+      const feeds: Record<string, import("onnxruntime-web/webgpu").Tensor> = {
+        [inputName]: createTensorFromFloat32(
+          ort,
+          nchwF32,
+          [1, 3, msg.size, msg.size],
+          inputTypeAt(active, 0),
+        ),
+      };
+
+      const tRunStart = performance.now();
+      const results = await active.run(feeds);
+      const runMs = Math.round(performance.now() - tRunStart);
+      if (import.meta.env.DEV) {
+        console.info("[gdet:webgpu][worker] timing", { stage: "run", modelId: msg.modelId, runMs });
+      }
+      const outputTensor = results[outputName];
+      if (!outputTensor) {
+        throw new Error("tensor de saída ausente");
+      }
+
+      const isFp16Out = outputTensor.type === "float16";
+      const outData = outputTensor.data as Float32Array | Uint16Array;
+      const alphaRgba = decodeOutputToAlphaRgba(outData, msg.size, msg.size, {
+        isFp16: isFp16Out,
+      });
+
+      const response: RunRemoveBgSuccess = {
+        ok: true,
+        kind: "remove_bg",
+        requestId: msg.requestId,
+        alphaRgbaBuffer: alphaRgba.buffer as ArrayBuffer,
+        size: msg.size,
+      };
+      self.postMessage(response, [response.alphaRgbaBuffer]);
+      return;
     }
 
-    const nchwF32 = buildInputFloat32(
+    if (msg.type === "run_upscale_tile") {
+      const inputName = active.inputNames[0];
+      const outputName = active.outputNames[0];
+      if (!inputName || !outputName) {
+        throw new Error("assinatura de entrada/saída ONNX inválida (upscale)");
+      }
+
+      const nchwF32 = normalizeRgb01ToNchwFloat32(
+        new Uint8ClampedArray(msg.rgbaBuffer),
+        msg.width,
+        msg.height,
+      );
+      const feeds: Record<string, import("onnxruntime-web/webgpu").Tensor> = {
+        [inputName]: createTensorFromFloat32(
+          ort,
+          nchwF32,
+          [1, 3, msg.height, msg.width],
+          inputTypeAt(active, 0),
+        ),
+      };
+
+      const tRunStart = performance.now();
+      const results = await active.run(feeds);
+      const runMs = Math.round(performance.now() - tRunStart);
+      if (import.meta.env.DEV) {
+        console.info("[gdet:webgpu][worker] timing", {
+          stage: "run_upscale_tile",
+          modelId: msg.modelId,
+          runMs,
+        });
+      }
+      const outputTensor = results[outputName];
+      if (!outputTensor) {
+        throw new Error("tensor de saída ausente (upscale)");
+      }
+
+      const dims = outputTensor.dims;
+      const outHeight = Number(dims[dims.length - 2] ?? msg.height * 4);
+      const outWidth = Number(dims[dims.length - 1] ?? msg.width * 4);
+      const isFp16Out = outputTensor.type === "float16";
+      const hwc = decodeNchwRgbFloat(
+        outputTensor.data as Float32Array | Uint16Array,
+        outWidth,
+        outHeight,
+        isFp16Out,
+      );
+
+      const response: RunUpscaleTileSuccess = {
+        ok: true,
+        kind: "upscale_tile",
+        requestId: msg.requestId,
+        outRgbBuffer: hwc.buffer as ArrayBuffer,
+        outWidth,
+        outHeight,
+      };
+      self.postMessage(response, [response.outRgbBuffer]);
+      return;
+    }
+
+    // run_inpaint (LaMa: inputs `image` [1,3,512,512] e `mask` [1,1,512,512])
+    const imageIdx = active.inputNames.findIndex((n) => n.toLowerCase().includes("image"));
+    const maskIdx = active.inputNames.findIndex((n) => n.toLowerCase().includes("mask"));
+    const safeImageIdx = imageIdx >= 0 ? imageIdx : 0;
+    const safeMaskIdx = maskIdx >= 0 ? maskIdx : 1;
+    const imageName = active.inputNames[safeImageIdx];
+    const maskName = active.inputNames[safeMaskIdx];
+    const outputName = active.outputNames[0];
+    if (!imageName || !maskName || !outputName) {
+      throw new Error("assinatura de entrada/saída ONNX inválida (inpaint)");
+    }
+
+    const imgNchw = normalizeRgb01ToNchwFloat32(
       new Uint8ClampedArray(msg.rgbaBuffer),
       msg.size,
-      msg.mean,
-      msg.std,
+      msg.size,
     );
-
-    const inputMeta = active.inputMetadata[0];
-    const inputType =
-      inputMeta && "type" in inputMeta && typeof inputMeta.type === "string"
-        ? inputMeta.type
-        : "float32";
-
-    const feeds: Record<string, import("onnxruntime-web/webgpu").Tensor> = {};
-    if (inputType === "float16") {
-      const f16 = new Uint16Array(nchwF32.length);
-      for (let i = 0; i < nchwF32.length; i += 1) {
-        f16[i] = float32ToFloat16Bits(nchwF32[i] ?? 0);
-      }
-      feeds[inputName] = new ort.Tensor("float16", f16 as unknown as Float32Array, [
-        1,
-        3,
-        msg.size,
-        msg.size,
-      ]);
-    } else {
-      feeds[inputName] = new ort.Tensor("float32", nchwF32, [1, 3, msg.size, msg.size]);
+    const maskBytes = new Uint8Array(msg.maskBinaryBuffer);
+    const maskNchw = new Float32Array(msg.size * msg.size);
+    for (let i = 0; i < maskNchw.length; i += 1) {
+      maskNchw[i] = (maskBytes[i] ?? 0) >= 128 ? 1 : 0;
     }
+
+    const feeds: Record<string, import("onnxruntime-web/webgpu").Tensor> = {
+      [imageName]: createTensorFromFloat32(
+        ort,
+        imgNchw,
+        [1, 3, msg.size, msg.size],
+        inputTypeAt(active, safeImageIdx),
+      ),
+      [maskName]: createTensorFromFloat32(
+        ort,
+        maskNchw,
+        [1, 1, msg.size, msg.size],
+        inputTypeAt(active, safeMaskIdx),
+      ),
+    };
 
     const tRunStart = performance.now();
     const results = await active.run(feeds);
     const runMs = Math.round(performance.now() - tRunStart);
     if (import.meta.env.DEV) {
-      console.info("[gdet:webgpu][worker] timing", { stage: "run", runMs });
+      console.info("[gdet:webgpu][worker] timing", {
+        stage: "run_inpaint",
+        modelId: msg.modelId,
+        runMs,
+      });
     }
     const outputTensor = results[outputName];
     if (!outputTensor) {
-      throw new Error("tensor de saída ausente");
+      throw new Error("tensor de saída ausente (inpaint)");
     }
 
     const isFp16Out = outputTensor.type === "float16";
-    const outData = outputTensor.data as Float32Array | Uint16Array;
-    const alphaRgba = decodeOutputToAlphaRgba(outData, msg.size, msg.size, {
-      isFp16: isFp16Out,
-    });
+    const hwc = decodeNchwRgbFloat(
+      outputTensor.data as Float32Array | Uint16Array,
+      msg.size,
+      msg.size,
+      isFp16Out,
+    );
+    const outRgba = new Uint8ClampedArray(msg.size * msg.size * 4);
+    for (let i = 0; i < msg.size * msg.size; i += 1) {
+      const sOff = i * 3;
+      const dOff = i * 4;
+      outRgba[dOff] = Math.round((hwc[sOff] ?? 0) * 255);
+      outRgba[dOff + 1] = Math.round((hwc[sOff + 1] ?? 0) * 255);
+      outRgba[dOff + 2] = Math.round((hwc[sOff + 2] ?? 0) * 255);
+      outRgba[dOff + 3] = 255;
+    }
 
-    const response: RunWorkerSuccess = {
+    const response: RunInpaintSuccess = {
       ok: true,
+      kind: "inpaint",
       requestId: msg.requestId,
-      alphaRgbaBuffer: alphaRgba.buffer as ArrayBuffer,
+      rgbaBuffer: outRgba.buffer as ArrayBuffer,
       size: msg.size,
     };
-    self.postMessage(response, [response.alphaRgbaBuffer]);
+    self.postMessage(response, [response.rgbaBuffer]);
   } catch (err) {
     const errorCode = classifyError(err);
     const effectiveStage: FailureStage =

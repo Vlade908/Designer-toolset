@@ -152,14 +152,11 @@ export interface ExecutionModeInput {
 }
 
 /**
- * Resolve o modo de execução efetivo.
- * Na Fase 4.2, apenas `remove_bg` pode rodar localmente; `upscale` e `inpaint`
- * permanecem sempre em `"server"` (ADR-0002).
+ * Resolve o modo de execução efetivo para remove_bg, upscale e inpaint.
+ * Mantém fallback direto para `"server"` quando hardware/flag/entitlement não permitem
+ * ou quando a operação já sofreu degradação nesta sessão.
  */
 export function resolveExecutionMode(input: ExecutionModeInput): "local_webgpu" | "server" {
-  if (input.operation !== "remove_bg") {
-    return "server";
-  }
   if (
     input.preference === "local_webgpu" &&
     input.webgpuSupported &&
