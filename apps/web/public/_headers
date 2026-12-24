@@ -8,7 +8,7 @@
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; connect-src 'self' https: blob:; font-src 'self' data:
+  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://pub-a226be0d60154a4ea8d28d348696c8ff.r2.dev; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; connect-src 'self' https://pub-a226be0d60154a4ea8d28d348696c8ff.r2.dev https: blob:; font-src 'self' data:
   # Ative COOP/COEP apenas se multi-threading WASM (SharedArrayBuffer / numThreads > 1) for habilitado:
   # Cross-Origin-Opener-Policy: same-origin
   # Cross-Origin-Embedder-Policy: credentialless
