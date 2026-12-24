@@ -280,6 +280,15 @@ mod tests {
         assert!(matches!(res, Err(AppError::Internal { .. })));
     }
 
+    #[test]
+    fn rediss_tls_url_constructs_clients() {
+        let url = "rediss://default:placeholder@example.upstash.io:6379";
+        let store = RedisEphemeralStore::new(url);
+        assert!(store.is_ok());
+        let queue = crate::adapters::queue::RedisStreamQueue::new(url, 50, 1800);
+        assert!(queue.is_ok());
+    }
+
     #[tokio::test]
     async fn unreachable_redis_returns_service_unavailable_without_panic() {
         let store = match RedisEphemeralStore::new("redis://127.0.0.1:1") {
