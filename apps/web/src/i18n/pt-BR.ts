@@ -87,6 +87,8 @@ export const ptBR = {
     cacheCleared: "Cache do modelo local removido.",
     optInHint:
       "Download único com verificação SHA-256 salvo em OPFS (licença MIT). Nenhum peso é baixado sem sua confirmação.",
+    coldStartHint:
+      "Na primeira execução local desta sessão, a compilação inicial dos shaders na GPU pode levar cerca de 1–2 min.",
     fallbackNotice:
       "WebGPU indisponível nesta execução — alternando automaticamente para Nuvem · GPU.",
     fallbackBlockedByPause:

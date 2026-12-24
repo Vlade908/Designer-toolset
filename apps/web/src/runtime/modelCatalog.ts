@@ -14,10 +14,10 @@ export interface LocalModelSpec {
 }
 
 const DEFAULT_BIREFNET_LITE_URL =
-  "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx";
+  "https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu/resolve/main/onnx/model_fp16.onnx";
 const DEFAULT_BIREFNET_LITE_SHA256 =
-  "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402";
-const DEFAULT_BIREFNET_LITE_SIZE_BYTES = 114_538_221;
+  "2290313b335cfdb867eefac47b46aa2b225793fc3deb4da8dbc86e71e9cff2d7";
+const DEFAULT_BIREFNET_LITE_SIZE_BYTES = 123_210_389;
 
 function readEnv(key: string): string | undefined {
   const env = import.meta.env as Record<string, string | undefined>;
@@ -28,14 +28,15 @@ function readEnv(key: string): string | undefined {
 /**
  * Catálogo oficial de modelos locais permitidos no navegador (ADR-0002 / ADR-0004).
  * Apenas licenças permissivas (MIT / Apache-2.0). BRIA RMBG é estritamente proibido.
+ * Usa grafo reescrito para WebGPU (<= 7 storage buffers por shader, sem nós Sum/int64).
  */
 export const LOCAL_BIREFNET_LITE_MODEL: LocalModelSpec = {
-  id: "birefnet-lite-fp16",
-  cacheKey: "birefnet-lite-fp16-v1.onnx",
+  id: "birefnet-lite-webgpu-fp16",
+  cacheKey: "birefnet-lite-webgpu-fp16-v2.onnx",
   operation: "remove_bg",
-  displayName: "BiRefNet-lite FP16",
+  displayName: "BiRefNet-lite WebGPU FP16",
   license: "MIT",
-  version: "1.0",
+  version: "2.0",
   url: readEnv("VITE_LOCAL_MODEL_URL") ?? DEFAULT_BIREFNET_LITE_URL,
   sizeBytes: DEFAULT_BIREFNET_LITE_SIZE_BYTES,
   sha256: (readEnv("VITE_LOCAL_MODEL_SHA256") ?? DEFAULT_BIREFNET_LITE_SHA256).toLowerCase(),

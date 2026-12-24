@@ -25,7 +25,7 @@ Python Worker Isolado (apps/worker-python: non-root, RO rootfs, ZERO egress)
 
 | Operação API | Modelo Padrão | Licença | Estratégia | Runtime MVP | WebGPU Fase 4 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `remove_bg` | `BiRefNet` | MIT | Máscara alpha não destrutiva | Python Worker | `BiRefNet-lite` FP16 (`onnxruntime-web`, OPFS + SHA-256, `109.23 MiB`, fallback direto p/ server) |
+| `remove_bg` | `BiRefNet` | MIT | Máscara alpha não destrutiva | Python Worker | `BiRefNet-lite` WebGPU-patched FP16 (`onnxruntime-web`, OPFS + SHA-256, `117.50 MiB`, `<= 7` buffers/shader, fallback direto p/ server) |
 | `upscale` | `Real-ESRGAN` (`x4plus`) / `SwinIR` (opc.) | BSD-3 / Apache-2.0 | Tiling `512px` + overlap `32px` + feather | Python Worker | Desativado por padrão (fallback server) |
 | `inpaint` | `LaMa` (`big-lama`) | Apache-2.0 | ROI Crop-and-Composite (`padding=128px`) -> `patch` layer | Python Worker | ROI pequeno experimental (opt-in) |
 | *(proibido)* | `BRIA RMBG 1.4/2.0` | CC-BY-NC 4.0 | **Proibido** (incompatível com SaaS) | — | — |

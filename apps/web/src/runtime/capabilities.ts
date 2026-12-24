@@ -1,6 +1,7 @@
 import type { Operation } from "../api/client";
 
 export const MIN_WEBGPU_BUFFER_BYTES = 256 * 1024 * 1024;
+export const MIN_WEBGPU_STORAGE_BUFFERS = 8;
 export const MIN_DEVICE_MEMORY_GB = 4;
 
 export type WebGpuDisableReason =
@@ -11,19 +12,24 @@ export type WebGpuDisableReason =
   | "no_webgpu"
   | "no_adapter"
   | "low_buffer_limit"
+  | "low_storage_buffers"
   | "device_failed";
 
 export interface WebGpuCapability {
   supported: boolean;
   reason: WebGpuDisableReason;
   maxBufferSize?: number;
+  maxStorageBuffersPerShaderStage?: number;
 }
 
 export interface WebGpuAdapterLike {
   limits?: {
     maxBufferSize?: number;
+    maxStorageBuffersPerShaderStage?: number;
   };
-  requestDevice: () => Promise<{ destroy?: () => void }>;
+  requestDevice: (descriptor?: {
+    requiredLimits?: { maxStorageBuffersPerShaderStage?: number };
+  }) => Promise<{ destroy?: () => void }>;
 }
 
 export interface WebGpuNavigatorLike {
@@ -97,12 +103,43 @@ export async function detectWebGpuCapability(
     return { supported: false, reason: "low_buffer_limit", maxBufferSize };
   }
 
+  const maxStorageBuffersPerShaderStage = adapter.limits?.maxStorageBuffersPerShaderStage;
+  if (
+    typeof maxStorageBuffersPerShaderStage === "number" &&
+    maxStorageBuffersPerShaderStage < MIN_WEBGPU_STORAGE_BUFFERS
+  ) {
+    return {
+      supported: false,
+      reason: "low_storage_buffers",
+      maxBufferSize,
+      maxStorageBuffersPerShaderStage,
+    };
+  }
+
   try {
-    const device = await adapter.requestDevice();
+    const descriptor =
+      typeof maxStorageBuffersPerShaderStage === "number"
+        ? {
+            requiredLimits: {
+              maxStorageBuffersPerShaderStage,
+            },
+          }
+        : undefined;
+    const device = await adapter.requestDevice(descriptor);
     device.destroy?.();
-    return { supported: true, reason: "ok", maxBufferSize };
+    return {
+      supported: true,
+      reason: "ok",
+      maxBufferSize,
+      maxStorageBuffersPerShaderStage,
+    };
   } catch {
-    return { supported: false, reason: "device_failed", maxBufferSize };
+    return {
+      supported: false,
+      reason: "device_failed",
+      maxBufferSize,
+      maxStorageBuffersPerShaderStage,
+    };
   }
 }
 

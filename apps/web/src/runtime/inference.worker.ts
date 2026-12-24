@@ -26,16 +26,76 @@ interface RunWorkerSuccess {
   size: number;
 }
 
+type FailureStage = "createSession" | "run" | "deviceLost";
+
 interface RunWorkerFailure {
   ok: false;
   requestId: number;
+  stage: FailureStage;
   errorCode: "WEBGPU_OOM" | "WEBGPU_DEVICE_LOST" | "WEBGPU_INFERENCE_FAILED";
+  errorName: string;
+  message: string;
+}
+
+interface DeviceLostWorkerNotice {
+  ok: false;
+  type: "deviceLost";
+  stage: "deviceLost";
+  errorCode: "WEBGPU_DEVICE_LOST";
+  errorName: string;
   message: string;
 }
 
 let ortModule: OrtModule | null = null;
 let session: OrtSession | null = null;
 let cachedModelByteLength = 0;
+let deviceLostHooked = false;
+
+function logDevWorkerFailure(
+  stage: FailureStage,
+  errorCode: RunWorkerFailure["errorCode"],
+  errorName: string,
+  message: string,
+): void {
+  if (import.meta.env.DEV) {
+    console.warn("[gdet:webgpu][worker]", { stage, code: errorCode, name: errorName, message });
+  }
+}
+
+function hookWebGpuDeviceLost(ort: OrtModule): void {
+  if (deviceLostHooked) return;
+  deviceLostHooked = true;
+  try {
+    const devPromise = ort.env.webgpu?.device as
+      | Promise<{ lost?: Promise<{ reason?: string; message?: string }> }>
+      | undefined;
+    if (!devPromise || typeof devPromise.then !== "function") return;
+    void devPromise
+      .then((device) => {
+        if (!device?.lost || typeof device.lost.then !== "function") return;
+        void device.lost.then((info) => {
+          const reason = info?.reason ?? "unknown";
+          const detail = info?.message ?? "";
+          const message = `GPUDevice lost (${reason})${detail ? `: ${detail}` : ""}`;
+          logDevWorkerFailure("deviceLost", "WEBGPU_DEVICE_LOST", "GPUDeviceLostInfo", message);
+          const notice: DeviceLostWorkerNotice = {
+            ok: false,
+            type: "deviceLost",
+            stage: "deviceLost",
+            errorCode: "WEBGPU_DEVICE_LOST",
+            errorName: "GPUDeviceLostInfo",
+            message,
+          };
+          self.postMessage(notice);
+        });
+      })
+      .catch(() => {
+        // Ignora falha ao anexar observador diagnóstico de device.lost.
+      });
+  } catch {
+    // Ignora se env.webgpu.device não estiver exposto no runtime atual.
+  }
+}
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array(1);
@@ -99,11 +159,19 @@ async function ensureSession(modelBytes?: ArrayBuffer): Promise<{ ort: OrtModule
       session = null;
     }
     // WebGPU apenas — em falha, o frontend faz fallback direto para Nuvem · GPU (sem WASM lento).
+    // Grafo `wonfy/BiRefNet_lite-ONNX-webgpu` já é pré-folded (<= 7 storage buffers/shader);
+    // `graphOptimizationLevel: "disabled"` evita overhead e re-folding no cold start.
+    const tCreateStart = performance.now();
     session = await ortModule.InferenceSession.create(new Uint8Array(modelBytes), {
-      executionProviders: ["webgpu"],
-      graphOptimizationLevel: "all",
+      executionProviders: [{ name: "webgpu", preferredLayout: "NCHW" }],
+      graphOptimizationLevel: "disabled",
     });
+    const createSessionMs = Math.round(performance.now() - tCreateStart);
+    if (import.meta.env.DEV) {
+      console.info("[gdet:webgpu][worker] timing", { stage: "createSession", createSessionMs });
+    }
     cachedModelByteLength = modelBytes.byteLength;
+    hookWebGpuDeviceLost(ortModule);
   }
 
   return { ort: ortModule, active: session };
@@ -173,8 +241,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     return;
   }
 
+  let stage: FailureStage = "createSession";
   try {
     const { ort, active } = await ensureSession(msg.modelBytes);
+    stage = "run";
     const inputName = active.inputNames[0];
     const outputName = active.outputNames[0];
     if (!inputName || !outputName) {
@@ -206,7 +276,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       feeds[inputName] = new ort.Tensor("float32", nchwF32, [1, 3, msg.size, msg.size]);
     }
 
+    const tRunStart = performance.now();
     const results = await active.run(feeds);
+    const runMs = Math.round(performance.now() - tRunStart);
+    if (import.meta.env.DEV) {
+      console.info("[gdet:webgpu][worker] timing", { stage: "run", runMs });
+    }
     const outputTensor = results[outputName];
     if (!outputTensor) {
       throw new Error("tensor de saída ausente");
@@ -224,11 +299,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     };
     self.postMessage(response, [response.alphaRgbaBuffer]);
   } catch (err) {
+    const errorCode = classifyError(err);
+    const effectiveStage: FailureStage =
+      errorCode === "WEBGPU_DEVICE_LOST" ? "deviceLost" : stage;
+    const errorName = err instanceof Error ? err.name : typeof err;
+    const message = err instanceof Error ? err.message : String(err);
+    logDevWorkerFailure(effectiveStage, errorCode, errorName, message);
     const failure: RunWorkerFailure = {
       ok: false,
       requestId: msg.requestId,
-      errorCode: classifyError(err),
-      message: err instanceof Error ? err.message : String(err),
+      stage: effectiveStage,
+      errorCode,
+      errorName,
+      message,
     };
     self.postMessage(failure);
   }
