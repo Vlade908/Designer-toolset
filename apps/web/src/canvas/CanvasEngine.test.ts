@@ -20,6 +20,7 @@ import {
   type JobResult,
   loadActiveAsset,
   loadActiveResult,
+  resolveAssetUrl,
   saveActiveAsset,
   saveActiveResult,
 } from "../api/client";
@@ -172,6 +173,29 @@ describe("CanvasEngine brush cursor preview helpers", () => {
     expect(shouldShowBrushCursor("brush", true, true, "touch", false, 1)).toBe(false);
     expect(shouldShowBrushCursor("brush", true, true, "mouse", true, 1)).toBe(false);
     expect(shouldShowBrushCursor("eraser", true, true, "mouse", false, 2)).toBe(false);
+  });
+});
+
+describe("resolveAssetUrl", () => {
+  it("prefixes relative API paths with apiBase while keeping blob/data/http URLs intact", () => {
+    expect(resolveAssetUrl("/api/v1/assets/abc", "http://127.0.0.1:8080")).toBe(
+      "http://127.0.0.1:8080/api/v1/assets/abc",
+    );
+    expect(resolveAssetUrl("/api/v1/assets/abc", "http://127.0.0.1:8080/")).toBe(
+      "http://127.0.0.1:8080/api/v1/assets/abc",
+    );
+    expect(resolveAssetUrl("/api/v1/assets/abc", "")).toBe("/api/v1/assets/abc");
+    expect(resolveAssetUrl("blob:http://localhost:5173/123", "http://127.0.0.1:8080")).toBe(
+      "blob:http://localhost:5173/123",
+    );
+    expect(resolveAssetUrl("data:image/png;base64,AA==", "http://127.0.0.1:8080")).toBe(
+      "data:image/png;base64,AA==",
+    );
+    expect(resolveAssetUrl("https://cdn.example.com/a.png", "http://127.0.0.1:8080")).toBe(
+      "https://cdn.example.com/a.png",
+    );
+    expect(resolveAssetUrl(null, "http://127.0.0.1:8080")).toBeNull();
+    expect(resolveAssetUrl(undefined, "http://127.0.0.1:8080")).toBeNull();
   });
 });
 

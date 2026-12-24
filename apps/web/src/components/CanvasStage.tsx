@@ -103,8 +103,11 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(funct
       return;
     }
     let cancelled = false;
-    void engine.setProxyFromUrl(proxyUrl).catch(() => {
+    void engine.setProxyFromUrl(proxyUrl).catch((err: unknown) => {
       if (cancelled) return;
+      if (import.meta.env.DEV) {
+        console.warn("[gdet:canvas] proxy load failed", { proxyUrl, err });
+      }
       engine.clear();
       onProxyErrorRef.current?.();
     });

@@ -25,6 +25,7 @@ import {
   saveActiveAsset,
   saveActiveJobId,
   saveActiveResult,
+  resolveAssetUrl,
   subscribeJobEvents,
   uploadAsset,
   uploadMaskBlob,
@@ -823,7 +824,11 @@ export function App() {
               type="file"
               accept="image/png,image/jpeg,image/webp"
               className="hidden"
-              onChange={(e) => void handleFileSelected(e.target.files?.[0])}
+              onChange={(e) => {
+                const selected = e.target.files?.[0];
+                e.currentTarget.value = "";
+                void handleFileSelected(selected);
+              }}
             />
             <div className="mt-3 flex gap-2">
               <button
@@ -1293,7 +1298,7 @@ export function App() {
 
         <CanvasStage
           ref={stageRef}
-          proxyUrl={asset?.proxyUrl ?? null}
+          proxyUrl={resolveAssetUrl(asset?.proxyUrl)}
           resultUrl={stageResultUrl}
           resultLayerKind={stageResultKind}
           patchPlacement={stagePatchPlacement}
