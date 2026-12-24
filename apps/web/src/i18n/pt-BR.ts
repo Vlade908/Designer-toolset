@@ -123,6 +123,18 @@ export const ptBR = {
     runButton: "Executar job",
     cancelButton: "Cancelar e estornar",
   },
+  upscaleLocal: {
+    modeSectionTitle: "Modo de execução",
+    cloudMode: "Nuvem · GPU (Real-ESRGAN)",
+    localMode: "Local · Sem IA (Rápido)",
+    localHint:
+      "Fallback local em tiles (interpolação de alta qualidade, sem IA). Super-resolução Real-ESRGAN requer Nuvem · GPU.",
+    sharpenLabel: "Nitidez sutil (Unsharp Mask)",
+    localBadge: "Fallback local · Sem IA",
+    switchToLocalButton: "Usar Upscale Local (Sem IA)",
+    stageProcessing: "local_tiled_upscale",
+    stageDone: "local_upscale_completed",
+  },
   job: {
     sectionTitle: "Progresso em tempo real (SSE)",
     idle: "Nenhum job ativo.",
@@ -220,7 +232,15 @@ export const ptBR = {
     "errors.job.upscaleExceedsTier": "A resolução final do upscale excede o limite do plano atual.",
     "errors.job.notFound": "Job não encontrado.",
     "errors.job.cloudWorkerOffline":
-      "Processamento em Nuvem · GPU indisponível neste ambiente (worker offline). Use o modo Local · WebGPU para remoção de fundo.",
+      "Processamento em Nuvem · GPU indisponível neste ambiente (worker offline).",
+    "errors.job.cloudWorkerOffline.remove_bg":
+      "Worker Nuvem · GPU offline neste ambiente. Alterne para Local · WebGPU (BiRefNet) para remover o fundo localmente.",
+    "errors.job.cloudWorkerOffline.upscale":
+      "Worker Nuvem · GPU (Real-ESRGAN) offline neste ambiente. Use o modo Local · Sem IA (Rápido) para ampliar a imagem no navegador.",
+    "errors.job.cloudWorkerOffline.inpaint":
+      "Worker Nuvem · GPU (LaMa) offline neste ambiente. A remoção de objetos (inpainting) requer o worker de nuvem ativo.",
+    "errors.upscale.browserLimitExceeded":
+      "A imagem ampliada excede o limite seguro de memória do navegador (máx. 8192 px / 32 MP).",
     "errors.asset.notFound": "Asset não encontrado ou expirado.",
     "errors.quota.exceeded": "Cota ou concorrência máxima atingida para o plano atual.",
     "errors.quota.freeTierPaused":

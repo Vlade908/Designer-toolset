@@ -33,7 +33,7 @@ import {
 import type { MaskHistoryState, MaskRefineState } from "./canvas/CanvasEngine";
 import { BillingModal } from "./components/BillingModal";
 import { CanvasStage, type CanvasStageHandle } from "./components/CanvasStage";
-import { errorMessageFromKey, messages } from "./i18n";
+import { errorMessageForOperation, errorMessageFromKey, messages } from "./i18n";
 import {
   detectWebGpuCapability,
   resolveExecutionMode,
@@ -46,6 +46,12 @@ import {
   LocalWebGpuRunner,
   logWebGpuDevDiagnostic,
 } from "./runtime/localInference";
+import {
+  LOCAL_UPSCALE_MODEL_ID,
+  LOCAL_UPSCALE_MODEL_VERSION,
+  LocalUpscaleLimitError,
+  runLocalTiledUpscale,
+} from "./runtime/localUpscale";
 import {
   type CachedModelInfo,
   clearModelCache,
@@ -89,6 +95,9 @@ export function App() {
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [localMaskBlob, setLocalMaskBlob] = useState<Blob | null>(null);
   const [localMaskUrl, setLocalMaskUrl] = useState<string | null>(null);
+  const [localRasterBlob, setLocalRasterBlob] = useState<Blob | null>(null);
+  const [localRasterUrl, setLocalRasterUrl] = useState<string | null>(null);
+  const [localRasterProxyUrl, setLocalRasterProxyUrl] = useState<string | null>(null);
   const [localExportBusy, setLocalExportBusy] = useState(false);
 
   const [uploading, setUploading] = useState(false);
@@ -98,6 +107,9 @@ export function App() {
 
   const [operation, setOperation] = useState<Operation>("remove_bg");
   const [scaleFactor, setScaleFactor] = useState<2 | 4>(2);
+  const [upscaleMode, setUpscaleMode] = useState<"server" | "local_fallback">("server");
+  const [upscaleSharpen, setUpscaleSharpen] = useState(true);
+  const [cloudWorkerOfflineDetected, setCloudWorkerOfflineDetected] = useState(false);
   const [ownershipAttestation, setOwnershipAttestation] = useState(false);
   const [simulateFailure, setSimulateFailure] = useState(false);
 
@@ -135,6 +147,8 @@ export function App() {
   const runnerRef = useRef<LocalWebGpuRunner | null>(null);
   const localProxyUrlRef = useRef<string | null>(null);
   const localMaskUrlRef = useRef<string | null>(null);
+  const localRasterUrlRef = useRef<string | null>(null);
+  const localRasterProxyUrlRef = useRef<string | null>(null);
 
   const revokeLocalProxy = useCallback(() => {
     if (localProxyUrlRef.current) {
@@ -150,6 +164,20 @@ export function App() {
     }
     setLocalMaskUrl(null);
     setLocalMaskBlob(null);
+  }, []);
+
+  const revokeLocalRaster = useCallback(() => {
+    if (localRasterUrlRef.current) {
+      URL.revokeObjectURL(localRasterUrlRef.current);
+      localRasterUrlRef.current = null;
+    }
+    if (localRasterProxyUrlRef.current) {
+      URL.revokeObjectURL(localRasterProxyUrlRef.current);
+      localRasterProxyUrlRef.current = null;
+    }
+    setLocalRasterBlob(null);
+    setLocalRasterUrl(null);
+    setLocalRasterProxyUrl(null);
   }, []);
 
   useEffect(() => {
@@ -306,8 +334,9 @@ export function App() {
       runnerRef.current?.dispose();
       revokeLocalProxy();
       revokeLocalMask();
+      revokeLocalRaster();
     };
-  }, [attachSse, refreshEntitlements, revokeLocalProxy, revokeLocalMask]);
+  }, [attachSse, refreshEntitlements, revokeLocalProxy, revokeLocalMask, revokeLocalRaster]);
 
   const entitlementAllowsWebGpu = entitlements ? entitlements.features.localWebGpuEnabled : true;
   const canUseLocalWebGpu = Boolean(
@@ -348,6 +377,7 @@ export function App() {
     setErrorText(null);
     setNotice(null);
     revokeLocalMask();
+    revokeLocalRaster();
     revokeLocalProxy();
     saveActiveResult(null);
     setActiveResult(null);
@@ -356,8 +386,11 @@ export function App() {
     setJob(null);
     setLocalFile(file);
 
-    // No modo Local · WebGPU, mantém a imagem 100% local (upload lazy apenas se precisar de nuvem).
-    if (effectiveExecutionMode === "local_webgpu") {
+    // No modo Local · WebGPU ou fallback local de upscale, mantém a imagem 100% local.
+    if (
+      effectiveExecutionMode === "local_webgpu" ||
+      (operation === "upscale" && upscaleMode === "local_fallback")
+    ) {
       try {
         const preview = await createLocalProxyPreview(file, 2048);
         localProxyUrlRef.current = preview.proxyUrl;
@@ -405,6 +438,7 @@ export function App() {
       unsubscribeRef.current?.();
       revokeLocalProxy();
       revokeLocalMask();
+      revokeLocalRaster();
       saveActiveAsset(null);
       saveActiveResult(null);
       saveActiveJobId(null);
@@ -427,6 +461,7 @@ export function App() {
   const handleProxyError = useCallback(() => {
     revokeLocalProxy();
     revokeLocalMask();
+    revokeLocalRaster();
     saveActiveAsset(null);
     saveActiveResult(null);
     setActiveResult(null);
@@ -434,7 +469,7 @@ export function App() {
     setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
     setLocalFile(null);
     setAsset(null);
-  }, [revokeLocalMask, revokeLocalProxy]);
+  }, [revokeLocalMask, revokeLocalProxy, revokeLocalRaster]);
 
   const handleDownloadLocalModel = async (): Promise<Uint8Array | null> => {
     setErrorText(null);
@@ -569,6 +604,85 @@ export function App() {
     setRefineMode(false);
     setRefineState({ isDirty: false, canUndo: false, canRedo: false, revision: 0 });
 
+    if (operation === "upscale" && upscaleMode === "local_fallback") {
+      revokeLocalRaster();
+      const localJobId = `local-upscale-${crypto.randomUUID()}`;
+      setJob({
+        jobId: localJobId,
+        status: "started",
+        stage: messages.upscaleLocal.stageProcessing,
+        percent: 5,
+        ledgerState: "committed",
+        result: null,
+        errorKey: null,
+        reconnecting: false,
+        resumed: false,
+      });
+
+      try {
+        let sourceBlob: Blob | null = localFile;
+        if (!sourceBlob && !isLocalAsset(asset)) {
+          const res = await fetch(getAssetUrl(asset.assetId), { credentials: "include" });
+          if (res.ok) {
+            sourceBlob = await res.blob();
+          }
+        }
+        if (!sourceBlob) {
+          setJob(null);
+          setErrorText(messages.errors["errors.upload.missingFile"]);
+          return;
+        }
+        const output = await runLocalTiledUpscale(sourceBlob, scaleFactor, {
+          sharpen: upscaleSharpen,
+          maxMegapixels: maxUpscaleMp,
+          onProgress: (stage, percent) => {
+            setJob((prev) =>
+              prev ? { ...prev, status: "progress", stage, percent } : prev,
+            );
+          },
+        });
+        localRasterUrlRef.current = output.url;
+        localRasterProxyUrlRef.current =
+          output.proxyUrl === output.url ? null : output.proxyUrl;
+        setLocalRasterBlob(output.blob);
+        setLocalRasterUrl(output.url);
+        setLocalRasterProxyUrl(output.proxyUrl);
+
+        const localResult: JobResult = {
+          layerType: "raster",
+          assetId: "local:raster",
+          offset: { x: 0, y: 0 },
+          boundingBox: { width: output.width, height: output.height },
+          provenance: {
+            model: LOCAL_UPSCALE_MODEL_ID,
+            modelVersion: LOCAL_UPSCALE_MODEL_VERSION,
+            executionMode: "local_webgpu",
+          },
+        };
+        setActiveResult(localResult);
+        saveActiveResult(null);
+        setJob({
+          jobId: localJobId,
+          status: "completed",
+          stage: messages.upscaleLocal.stageDone,
+          percent: 100,
+          ledgerState: "committed",
+          result: localResult,
+          errorKey: null,
+          reconnecting: false,
+          resumed: false,
+        });
+      } catch (err) {
+        setJob(null);
+        if (err instanceof LocalUpscaleLimitError) {
+          setErrorText(errorMessageFromKey(err.messageKey));
+        } else {
+          setErrorText(messages.errors.generic);
+        }
+      }
+      return;
+    }
+
     if (effectiveExecutionMode === "local_webgpu" && localFile) {
       revokeLocalMask();
       const localJobId = `local-${crypto.randomUUID()}`;
@@ -652,9 +766,12 @@ export function App() {
           await runServerJob();
         } catch (serverErr) {
           setJob(null);
+          if (serverErr instanceof ApiError && serverErr.code === "CLOUD_WORKER_OFFLINE") {
+            setCloudWorkerOfflineDetected(true);
+          }
           setErrorText(
             serverErr instanceof ApiError
-              ? errorMessageFromKey(serverErr.messageKey)
+              ? errorMessageForOperation(serverErr.messageKey, operation)
               : err instanceof LocalInferenceError
                 ? messages.errors["errors.webgpu.inferenceFailed"]
                 : messages.errors.network,
@@ -667,8 +784,13 @@ export function App() {
     try {
       await runServerJob();
     } catch (err) {
+      if (err instanceof ApiError && err.code === "CLOUD_WORKER_OFFLINE") {
+        setCloudWorkerOfflineDetected(true);
+      }
       setErrorText(
-        err instanceof ApiError ? errorMessageFromKey(err.messageKey) : messages.errors.network,
+        err instanceof ApiError
+          ? errorMessageForOperation(err.messageKey, operation)
+          : messages.errors.network,
       );
     }
   };
@@ -705,11 +827,12 @@ export function App() {
       ? estimateUpscaleOutput(asset.width, asset.height, scaleFactor, maxUpscaleMp)
       : null;
 
+  const isLocalUpscaleSelected = operation === "upscale" && upscaleMode === "local_fallback";
   const canRun =
     Boolean(asset) &&
     !uploading &&
     !modelDownloading &&
-    (effectiveExecutionMode === "local_webgpu" || !isFreeTierPaused) &&
+    (effectiveExecutionMode === "local_webgpu" || isLocalUpscaleSelected || !isFreeTierPaused) &&
     (operation !== "inpaint" || (ownershipAttestation && maskState.hasMask)) &&
     (operation !== "upscale" || !upscaleEstimate?.exceedsTier) &&
     (!job || isTerminal(job.status));
@@ -717,11 +840,13 @@ export function App() {
   const stageResultUrl = activeResult
     ? activeResult.assetId === "local:mask"
       ? localMaskUrl
-      : activeResult.layerType === "mask" || activeResult.layerType === "patch"
-        ? getAssetUrl(activeResult.assetId)
-        : activeResult.layerType === "raster"
-          ? getAssetProxyUrl(activeResult.assetId, 1600)
-          : null
+      : activeResult.assetId === "local:raster"
+        ? localRasterProxyUrl ?? localRasterUrl
+        : activeResult.layerType === "mask" || activeResult.layerType === "patch"
+          ? getAssetUrl(activeResult.assetId)
+          : activeResult.layerType === "raster"
+            ? getAssetProxyUrl(activeResult.assetId, 1600)
+            : null
     : null;
   const stageResultKind =
     activeResult &&
@@ -1065,6 +1190,81 @@ export function App() {
 
             {operation === "upscale" && (
               <div className="mt-3 flex flex-col gap-2 text-xs">
+                <div
+                  className="flex flex-col gap-2 rounded border p-2.5 text-[11px]"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    backgroundColor: "var(--bg-elevated)",
+                  }}
+                >
+                  <span
+                    className="font-semibold uppercase tracking-wider"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {messages.upscaleLocal.modeSectionTitle}
+                  </span>
+                  <div
+                    className="grid grid-cols-1 gap-1 overflow-hidden rounded border sm:grid-cols-2"
+                    style={{ borderColor: "var(--border-strong)" }}
+                  >
+                    {(["server", "local_fallback"] as const).map((mode) => {
+                      const active = upscaleMode === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            setUpscaleMode(mode);
+                            setErrorText(null);
+                          }}
+                          className="px-2 py-1.5 text-[11px] font-medium"
+                          style={{
+                            backgroundColor: active ? "var(--accent-bg)" : "var(--bg-surface)",
+                            color: active ? "var(--accent-fg)" : "var(--text-primary)",
+                          }}
+                        >
+                          {mode === "local_fallback"
+                            ? messages.upscaleLocal.localMode
+                            : messages.upscaleLocal.cloudMode}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {upscaleMode === "local_fallback" ? (
+                    <>
+                      <p style={{ color: "var(--text-secondary)" }}>
+                        {messages.upscaleLocal.localHint}
+                      </p>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={upscaleSharpen}
+                          onChange={(e) => setUpscaleSharpen(e.target.checked)}
+                        />
+                        <span>{messages.upscaleLocal.sharpenLabel}</span>
+                      </label>
+                    </>
+                  ) : (
+                    cloudWorkerOfflineDetected && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUpscaleMode("local_fallback");
+                          setErrorText(null);
+                        }}
+                        className="rounded border px-2.5 py-1.5 text-[11px] font-semibold"
+                        style={{
+                          borderColor: "var(--status-warn)",
+                          color: "var(--status-warn)",
+                          backgroundColor: "var(--bg-surface)",
+                        }}
+                      >
+                        {messages.upscaleLocal.switchToLocalButton}
+                      </button>
+                    )
+                  )}
+                </div>
+
                 <div className="flex items-center justify-between">
                   <span style={{ color: "var(--text-secondary)" }}>{messages.operations.scaleLabel}</span>
                   <select
@@ -1124,7 +1324,7 @@ export function App() {
               </div>
             )}
 
-            {effectiveExecutionMode === "server" && (
+            {effectiveExecutionMode === "server" && !isLocalUpscaleSelected && (
               <label className="mt-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
                 <input
                   type="checkbox"
@@ -1251,17 +1451,44 @@ export function App() {
                     )}
                     {asset && job.result.layerType === "raster" && (
                       <div className="mt-1 flex flex-col gap-1.5 font-sans">
-                        <a
-                          href={getAssetDownloadUrl(job.result.assetId)}
-                          download="gdet-upscaled.png"
-                          className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
-                          style={{
-                            backgroundColor: "var(--accent-bg)",
-                            color: "var(--accent-fg)",
-                          }}
-                        >
-                          {messages.job.downloadUpscaled}
-                        </a>
+                        {job.result.assetId === "local:raster" && localRasterBlob ? (
+                          <>
+                            <span
+                              className="w-fit rounded border px-1.5 py-0.5 font-mono text-[10px]"
+                              style={{
+                                borderColor: "var(--status-warn)",
+                                color: "var(--status-warn)",
+                              }}
+                            >
+                              {messages.upscaleLocal.localBadge}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                triggerBlobDownload(localRasterBlob, "gdet-upscaled.png")
+                              }
+                              className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                              style={{
+                                backgroundColor: "var(--accent-bg)",
+                                color: "var(--accent-fg)",
+                              }}
+                            >
+                              {messages.job.downloadUpscaled}
+                            </button>
+                          </>
+                        ) : (
+                          <a
+                            href={getAssetDownloadUrl(job.result.assetId)}
+                            download="gdet-upscaled.png"
+                            className="rounded px-2.5 py-1.5 text-center text-xs font-semibold"
+                            style={{
+                              backgroundColor: "var(--accent-bg)",
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {messages.job.downloadUpscaled}
+                          </a>
+                        )}
                       </div>
                     )}
                     {asset && job.result.layerType === "mask" && isLocalResult && localMaskUrl && (
